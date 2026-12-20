@@ -1,9 +1,3 @@
-//! Play a video file in GPUI.
-//!
-//! ffmpeg decodes the picture and the sound in two child processes. The sound goes to
-//! the audio device through cpal and is the master clock; the UI shows, on every frame
-//! it draws, the newest decoded picture whose time has come.
-
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -16,7 +10,6 @@ use anyhow::{Context as _, Result, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use gpui::RenderImage;
 
-/// How many decoded pictures may wait ahead of the clock.
 const VIDEO_QUEUE: usize = 6;
 
 pub struct VideoInfo {
@@ -51,7 +44,14 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
         n.parse::<f64>()? / d.parse::<f64>()?
     };
     let audio = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=index"])
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a",
+            "-show_entries",
+            "stream=index",
+        ])
         .args(["-of", "csv=p=0"])
         .arg(path)
         .output()?;
@@ -69,16 +69,13 @@ pub struct DecodedFrame {
     pub image: Arc<RenderImage>,
 }
 
-/// Media time, driven by the audio device when there is one, else by the wall clock.
 pub struct Clock {
     state: Mutex<ClockState>,
 }
 
 struct ClockState {
-    /// Media time the player started at.
     base: f64,
-    /// Media time of the first sample handed to the device in the latest callback,
-    /// when that callback happened, and how long until those samples are heard.
+    // (media time of the latest callback's first sample, when it ran, output latency)
     last: Option<(f64, Instant, f64)>,
     paused_at: Option<f64>,
     wall_start: Instant,
@@ -109,7 +106,9 @@ impl Clock {
         match s.last {
             // Interpolate between callbacks, but never run more than 100 ms ahead of
             // what the device has actually been given.
-            Some((pos, at, latency)) => (pos - latency + at.elapsed().as_secs_f64().min(0.1)).max(s.base),
+            Some((pos, at, latency)) => {
+                (pos - latency + at.elapsed().as_secs_f64().min(0.1)).max(s.base)
+            }
             None => s.base,
         }
     }
@@ -127,7 +126,6 @@ impl Clock {
     fn resume(&self) {
         let mut s = self.state.lock().unwrap();
         if let Some(t) = s.paused_at.take() {
-            // Restart the wall clock (or wait for the next audio callback) from here.
             s.base = t;
             s.wall_start = Instant::now();
             s.last = None;
@@ -154,7 +152,6 @@ pub struct Player {
 }
 
 impl Player {
-    /// `scale`: decode at this size instead of the file's own (for a smaller texture).
     pub fn open(path: &Path, start: f64, scale: Option<(u32, u32)>) -> Result<Self> {
         let mut info = probe(path)?;
         if let Some((w, h)) = scale {
@@ -168,11 +165,23 @@ impl Player {
 
         let (tx, frames) = sync_channel(VIDEO_QUEUE);
         spawn_video(
-            path.to_owned(), start, &info, tx, stop.clone(), children.clone(), decoder_done.clone(),
+            path.to_owned(),
+            start,
+            &info,
+            tx,
+            stop.clone(),
+            children.clone(),
+            decoder_done.clone(),
         )?;
 
         let audio = if info.has_audio {
-            match open_audio(path, start, stop.clone(), children.clone(), counters.clone()) {
+            match open_audio(
+                path,
+                start,
+                stop.clone(),
+                children.clone(),
+                counters.clone(),
+            ) {
                 Ok(a) => Some(a),
                 Err(e) => {
                     eprintln!("no sound, falling back to the wall clock: {e:#}");
@@ -200,7 +209,6 @@ impl Player {
         })
     }
 
-    /// The newest picture whose time has come, and how many older ones were skipped.
     pub fn take_due_frame(&mut self) -> (Option<DecodedFrame>, u32) {
         let now = self.clock.now();
         let half_frame = 0.5 / self.info.fps;
@@ -226,8 +234,6 @@ impl Player {
         (due, skipped)
     }
 
-    /// How long until the next picture is due. With none decoded yet, a short wait to
-    /// check again (a fifth of a frame, so a late picture still shows promptly).
     pub fn next_due_in(&mut self) -> Duration {
         let frame = 1.0 / self.info.fps;
         if self.pending.is_none() {
@@ -287,34 +293,54 @@ fn spawn_video(
 ) -> Result<()> {
     let (w, h, fps) = (info.width, info.height, info.fps);
     let mut child = Command::new("ffmpeg")
-        .args(["-nostdin", "-loglevel", "error", "-ss", &format!("{start:.3}"), "-i"])
+        .args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-ss",
+            &format!("{start:.3}"),
+            "-i",
+        ])
         .arg(&path)
-        .args(["-an", "-vf", &format!("scale={w}:{h}"), "-pix_fmt", "bgra", "-f", "rawvideo", "-"])
+        .args([
+            "-an",
+            "-vf",
+            &format!("scale={w}:{h}"),
+            "-pix_fmt",
+            "bgra",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
         .stdout(Stdio::piped())
         .spawn()
         .context("starting ffmpeg for the picture")?;
     let mut out = child.stdout.take().unwrap();
     children.lock().unwrap().push(child);
 
-    std::thread::Builder::new().name("video-decode".into()).spawn(move || {
-        let frame_len = (w * h * 4) as usize;
-        let mut index: u64 = 0;
-        while !stop.load(Ordering::Relaxed) {
-            let mut buf = vec![0u8; frame_len];
-            if out.read_exact(&mut buf).is_err() {
-                break;
+    std::thread::Builder::new()
+        .name("video-decode".into())
+        .spawn(move || {
+            let frame_len = (w * h * 4) as usize;
+            let mut index: u64 = 0;
+            while !stop.load(Ordering::Relaxed) {
+                let mut buf = vec![0u8; frame_len];
+                if out.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                // GPUI wants BGRA bytes; ffmpeg already wrote BGRA, the buffer type is only a carrier.
+                let Some(img) = image::RgbaImage::from_raw(w, h, buf) else {
+                    break;
+                };
+                let image = Arc::new(RenderImage::new([image::Frame::new(img)]));
+                let pts = start + index as f64 / fps;
+                index += 1;
+                if tx.send(DecodedFrame { pts, image }).is_err() {
+                    break;
+                }
             }
-            // GPUI wants BGRA bytes; ffmpeg already wrote BGRA, the buffer type is only a carrier.
-            let Some(img) = image::RgbaImage::from_raw(w, h, buf) else { break };
-            let image = Arc::new(RenderImage::new([image::Frame::new(img)]));
-            let pts = start + index as f64 / fps;
-            index += 1;
-            if tx.send(DecodedFrame { pts, image }).is_err() {
-                break;
-            }
-        }
-        done.store(true, Ordering::Relaxed);
-    })?;
+            done.store(true, Ordering::Relaxed);
+        })?;
     Ok(())
 }
 
@@ -330,42 +356,62 @@ fn open_audio(
         .context("no audio output device")?;
     let supported = device.default_output_config()?;
     if supported.sample_format() != cpal::SampleFormat::F32 {
-        bail!("device wants {:?} samples; the spike only does f32", supported.sample_format());
+        bail!(
+            "device wants {:?} samples; the spike only does f32",
+            supported.sample_format()
+        );
     }
     let config = supported.config();
     let (rate, channels) = (config.sample_rate, config.channels as usize);
 
     let mut child = Command::new("ffmpeg")
-        .args(["-nostdin", "-loglevel", "error", "-ss", &format!("{start:.3}"), "-i"])
+        .args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-ss",
+            &format!("{start:.3}"),
+            "-i",
+        ])
         .arg(path)
-        .args(["-vn", "-ac", &channels.to_string(), "-ar", &rate.to_string(), "-f", "f32le", "-"])
+        .args([
+            "-vn",
+            "-ac",
+            &channels.to_string(),
+            "-ar",
+            &rate.to_string(),
+            "-f",
+            "f32le",
+            "-",
+        ])
         .stdout(Stdio::piped())
         .spawn()
         .context("starting ffmpeg for the sound")?;
     let mut out = child.stdout.take().unwrap();
     children.lock().unwrap().push(child);
 
-    // Two seconds of sound between the decoder and the device.
     let (mut producer, mut consumer) = rtrb::RingBuffer::<f32>::new(rate as usize * channels * 2);
     let feed_stop = stop.clone();
-    std::thread::Builder::new().name("audio-decode".into()).spawn(move || {
-        let mut bytes = [0u8; 4096 * 4];
-        'outer: while !feed_stop.load(Ordering::Relaxed) {
-            let n = match out.read(&mut bytes) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n - n % 4,
-            };
-            for chunk in bytes[..n].chunks_exact(4) {
-                let sample = f32::from_le_bytes(chunk.try_into().unwrap());
-                while producer.push(sample).is_err() {
-                    if feed_stop.load(Ordering::Relaxed) {
-                        break 'outer;
+    std::thread::Builder::new()
+        .name("audio-decode".into())
+        .spawn(move || {
+            let mut bytes = [0u8; 4096 * 4];
+            'outer: while !feed_stop.load(Ordering::Relaxed) {
+                let n = match out.read(&mut bytes) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n - n % 4,
+                };
+                for chunk in bytes[..n].as_chunks::<4>().0 {
+                    let sample = f32::from_le_bytes(*chunk);
+                    while producer.push(sample).is_err() {
+                        if feed_stop.load(Ordering::Relaxed) {
+                            break 'outer;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
                     }
-                    std::thread::sleep(Duration::from_millis(5));
                 }
             }
-        }
-    })?;
+        })?;
 
     let clock = Arc::new(Clock::new(start, true));
     let cb_clock = clock.clone();
@@ -374,7 +420,10 @@ fn open_audio(
         config,
         move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
             let ts = info.timestamp();
-            let latency = ts.playback.saturating_duration_since(ts.callback).as_secs_f64();
+            let latency = ts
+                .playback
+                .saturating_duration_since(ts.callback)
+                .as_secs_f64();
             cb_clock.on_callback(start + played_frames as f64 / rate as f64, latency);
             let mut real = 0;
             for s in data.iter_mut() {

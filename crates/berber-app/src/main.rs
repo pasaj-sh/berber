@@ -1,10 +1,3 @@
-//! Can GPUI play a vertical short smoothly, with sound in sync?
-//!
-//!     cargo run --release -p berber-app -- <video.mp4> [--scale 540x960] [--exit-at-end]
-//!
-//! Space plays and pauses, the arrow keys jump 5 seconds, Q quits. Once a second the
-//! app prints what it drew to stderr, so a run can be judged without watching it.
-
 mod player;
 
 use std::path::PathBuf;
@@ -14,7 +7,7 @@ use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    App, Context, FocusHandle, Task, KeyDownEvent, ObjectFit, RenderImage, SharedString, Window,
+    App, Context, FocusHandle, KeyDownEvent, ObjectFit, RenderImage, SharedString, Task, Window,
     WindowBounds, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
@@ -42,10 +35,13 @@ fn parse_args() -> Result<Args> {
             _ => path = Some(PathBuf::from(a)),
         }
     }
-    Ok(Args { path: path.context("usage: berber-app <video> [--scale WxH] [--exit-at-end]")?, scale, exit_at_end })
+    Ok(Args {
+        path: path.context("usage: berber-app <video> [--scale WxH] [--exit-at-end]")?,
+        scale,
+        exit_at_end,
+    })
 }
 
-/// What one second of playback looked like.
 #[derive(Default)]
 struct Second {
     renders: u32,
@@ -74,7 +70,7 @@ struct PlayerView {
     totals: Totals,
     status: SharedString,
     ended: bool,
-    /// Wakes the view when the next picture is due; replacing it cancels the old one.
+    // Replacing the task cancels the pending wake-up.
     redraw: Option<Task<()>>,
 }
 
@@ -83,8 +79,12 @@ impl PlayerView {
         let player = Player::open(&args.path, 0.0, args.scale)?;
         eprintln!(
             "playing {} ({}x{} @ {:.2} fps, {:.1} s, sound: {})",
-            args.path.display(), player.info.width, player.info.height, player.info.fps,
-            player.info.duration, if player.info.has_audio { "yes" } else { "no" },
+            args.path.display(),
+            player.info.width,
+            player.info.height,
+            player.info.fps,
+            player.info.duration,
+            if player.info.has_audio { "yes" } else { "no" },
         );
         Ok(Self {
             args,
@@ -102,7 +102,8 @@ impl PlayerView {
     }
 
     fn seek(&mut self, delta: f64) {
-        let target = (self.player.clock.now() + delta).clamp(0.0, (self.player.info.duration - 0.5).max(0.0));
+        let target = (self.player.clock.now() + delta)
+            .clamp(0.0, (self.player.info.duration - 0.5).max(0.0));
         match Player::open(&self.args.path, target, self.args.scale) {
             Ok(p) => {
                 self.player = p;
@@ -130,11 +131,21 @@ impl PlayerView {
 
         if self.second_started.elapsed().as_secs_f64() >= 1.0 {
             let s = std::mem::take(&mut self.second);
-            let avg_drift = if s.shown > 0 { s.drift_ms_sum / s.shown as f64 } else { 0.0 };
+            let avg_drift = if s.shown > 0 {
+                s.drift_ms_sum / s.shown as f64
+            } else {
+                0.0
+            };
             let underruns = self.player.counters.audio_underruns.load(Ordering::Relaxed);
             let line = format!(
                 "t={:5.1}s  drawn {:3}/s  shown {:2}/s  skipped {}  drift avg {:+.0} ms max {:.0} ms  sound underruns {}",
-                self.player.clock.now(), s.renders, s.shown, s.skipped, avg_drift, s.drift_ms_max, underruns,
+                self.player.clock.now(),
+                s.renders,
+                s.shown,
+                s.skipped,
+                avg_drift,
+                s.drift_ms_max,
+                underruns,
             );
             if !self.player.is_paused() {
                 eprintln!("{line}");
@@ -152,7 +163,9 @@ impl PlayerView {
             let t = &self.totals;
             eprintln!(
                 "done: shown {} pictures, skipped {}, worst drift {:.0} ms, sound underruns {}",
-                t.shown, t.skipped, t.worst_drift_ms,
+                t.shown,
+                t.skipped,
+                t.worst_drift_ms,
                 self.player.counters.audio_underruns.load(Ordering::Relaxed),
             );
             if self.args.exit_at_end {
@@ -166,8 +179,7 @@ impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.player.is_paused() && !self.ended {
             self.tick(window, cx);
-            // Draw again only when the next picture is due: as many draws as the video
-            // has frames, whatever the monitor's refresh rate.
+            // Redraw when the next frame is due instead of on every vsync.
             let wait = self.player.next_due_in();
             self.redraw = Some(cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(wait).await;
@@ -176,7 +188,11 @@ impl Render for PlayerView {
         } else {
             self.redraw = None;
         }
-        let hint = if self.player.is_paused() { "duraklatıldı · Space: oynat" } else { "Space: duraklat · ←/→: 5 sn · Q: çık" };
+        let hint = if self.player.is_paused() {
+            "duraklatıldı · Space: oynat"
+        } else {
+            "Space: duraklat · ←/→: 5 sn · Q: çık"
+        };
         div()
             .id("player")
             .track_focus(&self.focus)
@@ -197,9 +213,13 @@ impl Render for PlayerView {
             .bg(rgb(0x000000))
             .text_color(rgb(0xE8E8E8))
             .text_size(px(12.0))
-            .child(div().flex_1().min_h_0().children(self.current.clone().map(|image| {
-                img(image).size_full().object_fit(ObjectFit::Contain)
-            })))
+            .child(
+                div().flex_1().min_h_0().children(
+                    self.current
+                        .clone()
+                        .map(|image| img(image).size_full().object_fit(ObjectFit::Contain)),
+                ),
+            )
             .child(
                 div()
                     .px_3()
@@ -208,7 +228,10 @@ impl Render for PlayerView {
                     .flex_col()
                     .gap_1()
                     .bg(rgb(0x111111))
-                    .child(format!("{:.1} / {:.1} s · {hint}", self.current_pts, self.player.info.duration))
+                    .child(format!(
+                        "{:.1} / {:.1} s · {hint}",
+                        self.current_pts, self.player.info.duration
+                    ))
                     .child(self.status.clone()),
             )
     }
@@ -226,7 +249,8 @@ fn main() -> Result<()> {
                 ..Default::default()
             },
             move |window, cx| {
-                let view = cx.new(|cx| PlayerView::new(args, cx).expect("could not open the video"));
+                let view =
+                    cx.new(|cx| PlayerView::new(args, cx).expect("could not open the video"));
                 window.focus(&view.read(cx).focus.clone(), cx);
                 view
             },
