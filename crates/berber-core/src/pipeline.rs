@@ -12,17 +12,25 @@ use std::time::{Duration, Instant};
 use crate::store::{JobStatus, Stream, StreamInfo, StreamStatus};
 use crate::{Error, Paths, Result, Settings, Store, Tool, Tools};
 
+pub mod ask;
 mod audio;
 mod chat;
 mod metadata;
+mod moments;
+mod shorts;
+mod signals;
 mod transcript;
 mod video;
 mod worker;
 
+pub use ask::{Connect, Spend};
 pub(crate) use audio::AUDIO_BYTES_PER_SECOND;
 pub use audio::Audio;
 pub use chat::Chat;
 pub use metadata::Metadata;
+pub use moments::Moments;
+pub use shorts::Shorts;
+pub use signals::Signals;
 pub use transcript::Transcript;
 pub use video::Video;
 pub use worker::Worker;
@@ -130,6 +138,9 @@ impl Pipeline {
             Box::new(Chat),
             Box::new(Audio),
             Box::new(Transcript),
+            Box::new(Signals),
+            Box::new(Moments::default()),
+            Box::new(Shorts::default()),
         ])
     }
 
@@ -909,7 +920,16 @@ mod tests {
         let id = h.store.add_stream(&source).unwrap().stream.id;
         assert_eq!(
             Pipeline::standard().stage_names(),
-            ["metadata", "video", "chat", "audio", "transcript"]
+            [
+                "metadata",
+                "video",
+                "chat",
+                "audio",
+                "transcript",
+                "signals",
+                "moments",
+                "shorts"
+            ]
         );
         let pipeline = Pipeline::new(vec![
             Box::new(Metadata),

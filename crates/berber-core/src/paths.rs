@@ -12,6 +12,11 @@ const AUDIO_FILE: &str = "audio.wav";
 const TRANSCRIPT_FILE: &str = "transcript.jsonl";
 const TRANSCRIPT_META_FILE: &str = "transcript.meta.json";
 const TRANSCRIPT_PARTS_DIR: &str = "transcript.parts";
+const SIGNALS_FILE: &str = "signals.json";
+const MOMENTS_FILE: &str = "moments.json";
+const MOMENTS_PARTS_DIR: &str = "moments.parts";
+const SHORTS_PARTS_DIR: &str = "shorts.parts";
+const USAGE_FILE: &str = "usage.json";
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -99,6 +104,30 @@ impl Paths {
         self.stream_dir_path(stream_id).join(TRANSCRIPT_PARTS_DIR)
     }
 
+    pub fn signals_path(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(SIGNALS_FILE)
+    }
+
+    /// The candidate moments the find pass saw, before any short is cut.
+    pub fn moments_path(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(MOMENTS_FILE)
+    }
+
+    /// Claude's answer for each window of the find pass, kept to resume and re-run for free.
+    pub fn moments_parts_dir(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(MOMENTS_PARTS_DIR)
+    }
+
+    /// The cut made from each candidate, kept to resume and re-run for free.
+    pub fn shorts_parts_dir(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(SHORTS_PARTS_DIR)
+    }
+
+    /// Tokens and time spent asking Claude, per stage.
+    pub fn usage_path(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(USAGE_FILE)
+    }
+
     pub fn models_dir(&self) -> Result<PathBuf> {
         create(self.data_dir.join("models"))
     }
@@ -173,6 +202,11 @@ mod tests {
             dir.join("transcript.meta.json")
         );
         assert_eq!(paths.transcript_parts_dir(1), dir.join("transcript.parts"));
+        assert_eq!(paths.signals_path(1), dir.join("signals.json"));
+        assert_eq!(paths.moments_path(1), dir.join("moments.json"));
+        assert_eq!(paths.moments_parts_dir(1), dir.join("moments.parts"));
+        assert_eq!(paths.shorts_parts_dir(1), dir.join("shorts.parts"));
+        assert_eq!(paths.usage_path(1), dir.join("usage.json"));
 
         stream.source = Source::File("/videos/vod.mkv".into());
         assert_eq!(paths.video_path(&stream), Path::new("/videos/vod.mkv"));

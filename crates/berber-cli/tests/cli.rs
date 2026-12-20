@@ -176,7 +176,16 @@ fn run_and_status_without_tools() {
         .collect();
     assert_eq!(
         stages,
-        ["metadata", "video", "chat", "audio", "transcript"],
+        [
+            "metadata",
+            "video",
+            "chat",
+            "audio",
+            "transcript",
+            "signals",
+            "moments",
+            "shorts"
+        ],
         "{status}"
     );
     for stage in &lines[lines.len() - 3..] {
@@ -436,4 +445,155 @@ fn set_key_needs_a_key() {
         .clone();
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("no key given"), "{stderr}");
+}
+
+#[test]
+fn shorts_list_and_detail() {
+    use berber_core::chat::ChatMessage;
+    use berber_core::store::{NewShort, ShortStatus};
+    use berber_core::transcript::{self, Segment, Word};
+    use berber_core::{Paths, Source, Store};
+
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let err = stderr_of_failure(home, &["shorts", "1"]);
+    assert!(err.contains("no stream #1"), "{err}");
+    stdout(home, &["add", "https://www.twitch.tv/videos/1234567890"]);
+    let err = stderr_of_failure(home, &["shorts", "1"]);
+    assert!(
+        err.contains("#1 has no shorts yet; run `berber run 1`"),
+        "{err}"
+    );
+
+    let paths = Paths::portable(home);
+    let store = Store::open(&paths.db_path()).unwrap();
+    let id = store
+        .add_stream(&Source::Twitch {
+            vod_id: "1234567890".into(),
+        })
+        .unwrap()
+        .stream
+        .id;
+    let short = |ranges: Vec<(f64, f64)>, score: f64, title: &str| NewShort {
+        ranges,
+        score,
+        title: title.into(),
+        description: "Bir izleyici sordu, cevabı net: siktir et bu hatayı dedi.".into(),
+        why: "Soru ve cevap tek başına anlaşılıyor.".into(),
+        chat_message: None,
+        model: "claude-opus-5-5".into(),
+        input_tokens: 15_000,
+        output_tokens: 900,
+        cost_usd: Some(0.21),
+    };
+    let mut first = short(
+        vec![(3725.0, 3760.0), (3800.0, 3830.5)],
+        8.0,
+        "Rust mı Go mu?",
+    );
+    first.chat_message = Some(ChatMessage {
+        offset_s: 3700.0,
+        user: "viewer_one".into(),
+        color: None,
+        text: "hocam rust mı go mu, amk derleyicisi bitmiyor".into(),
+        badges: Vec::new(),
+        emotes: Vec::new(),
+    });
+    store
+        .sync_shorts(
+            id,
+            &[
+                first,
+                short(vec![(100.0, 190.0)], 7.0, "Shit happens: deploy hikayesi"),
+            ],
+        )
+        .unwrap();
+    let second = store.shorts(id).unwrap()[1].id;
+    store
+        .set_short_status(second, ShortStatus::Rejected, Some("ekran lazım"))
+        .unwrap();
+
+    let words = |start: f64, text: &str| -> Vec<Word> {
+        text.split(' ')
+            .enumerate()
+            .map(|(i, w)| Word {
+                start: start + i as f64 * 0.5,
+                end: start + i as f64 * 0.5 + 0.4,
+                word: w.into(),
+                prob: 0.9,
+            })
+            .collect()
+    };
+    let segments: Vec<Segment> = [
+        (3726.0, "Bence Rust daha iyi bir seçim."),
+        (3770.0, "Bu kısım dışarıda kalıyor."),
+        (3801.0, "Çünkü derleyici seni koruyor."),
+    ]
+    .iter()
+    .map(|(start, text)| Segment::from_words(words(*start, text), "tr").unwrap())
+    .collect();
+    paths.stream_dir(id).unwrap();
+    transcript::write(&paths.transcript_path(id), &segments).unwrap();
+
+    let list = stdout(home, &["shorts", "1"]);
+    let lines: Vec<&str> = list.lines().collect();
+    assert_eq!(lines.len(), 3, "{list}");
+    assert!(
+        lines[0].contains("SCORE") && lines[0].contains("TITLE"),
+        "{list}"
+    );
+    let row: Vec<&str> = lines[1].split_whitespace().collect();
+    assert_eq!(
+        row,
+        [
+            "1", "8", "1:02:05", "1:03:51", "1:06", "pending", "Rust", "mı", "Go", "mu?"
+        ],
+        "{list}"
+    );
+    assert!(
+        lines[2].contains("rejected") && lines[2].contains("S*it happens"),
+        "{list}"
+    );
+
+    let detail = stdout(home, &["shorts", "1", "1"]);
+    assert!(detail.starts_with("1  Rust mı Go mu?\n"), "{detail}");
+    assert!(detail.contains("  score     8/10\n"), "{detail}");
+    assert!(
+        detail.contains("  ranges    1:02:05.0 - 1:02:40.0, 1:03:20.0 - 1:03:50.5  (1:06)\n"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(
+            "  chat      viewer_one: hocam rust mı go mu, a*k derleyicisi bitmiyor  (25 s before)\n"
+        ),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("claude-opus-5-5, 15000 tokens in, 900 out, $0.21"),
+        "{detail}"
+    );
+    assert!(detail.contains("s*ktir et"), "{detail}");
+    assert!(
+        detail.contains("1:02:06  Bence Rust daha iyi bir seçim.\n"),
+        "{detail}"
+    );
+    assert!(detail.contains("  ... 40 s left out ...\n"), "{detail}");
+    assert!(
+        detail.contains("1:03:21  Çünkü derleyici seni koruyor."),
+        "{detail}"
+    );
+    assert!(!detail.contains("dışarıda"), "{detail}");
+
+    let rejected = stdout(home, &["shorts", "1", "2"]);
+    assert!(
+        rejected.contains("  status    rejected (ekran lazım)\n"),
+        "{rejected}"
+    );
+
+    stdout(home, &["config", "set", "censor", "false"]);
+    let raw = stdout(home, &["shorts", "1"]);
+    assert!(raw.contains("Shit happens"), "{raw}");
+
+    let err = stderr_of_failure(home, &["shorts", "1", "9"]);
+    assert!(err.contains("#1 has no short 9"), "{err}");
 }

@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use berber_core::llm::keys::{self, ApiKey, KeySource, OsKeyring, SecretStore};
 use berber_core::llm::{self, ApiProvider};
-use berber_core::pipeline::Event;
+use berber_core::moments;
+use berber_core::pipeline::{Event, ask};
 use berber_core::settings::{Llm as LlmKind, WhisperModel};
-use berber_core::store::{JobStatus, Stream, StreamStatus};
+use berber_core::store::{JobStatus, Short, Stream, StreamStatus};
 use berber_core::tools::UpdateOutcome;
 use berber_core::{
     Error, Llm, Models, Paths, Pipeline, Settings, Source, Store, Tools, Worker, chat, models,
@@ -51,6 +52,13 @@ enum Command {
         /// Print only the first N messages
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
+    },
+    /// List a stream's shorts, or show one of them in full
+    Shorts {
+        id: i64,
+        /// The short's number in the list
+        #[arg(value_name = "N")]
+        number: Option<i64>,
     },
     /// Print a stream's transcript
     Transcript {
@@ -152,6 +160,10 @@ fn run(cli: Cli) -> Result<()> {
         Command::Run { ids } => run_streams(&paths, ids),
         Command::Status { id } => status(&paths, id),
         Command::Chat { id, limit } => chat(&paths, id, limit),
+        Command::Shorts { id, number } => match number {
+            Some(number) => show_short(&paths, id, number),
+            None => list_shorts(&paths, id),
+        },
         Command::Transcript { id, from, limit } => print_transcript(&paths, id, from, limit),
         Command::Remove { id } => {
             open_store(&paths)?.remove_stream(id)?;
@@ -431,7 +443,145 @@ fn status(paths: &Paths, id: i64) -> Result<()> {
         );
         println!("{}", line.trim_end());
     }
+
+    let usage = ask::read_usage(&paths.usage_path(id));
+    if !usage.is_empty() {
+        println!();
+        println!("CLAUDE");
+        for (stage, spend) in &usage {
+            println!("{stage:<width$}  {}", spend.summary());
+        }
+    }
     Ok(())
+}
+
+fn stream_shorts(paths: &Paths, id: i64) -> Result<(Vec<Short>, bool)> {
+    let store = open_store(paths)?;
+    store.stream(id)?.ok_or(Error::StreamNotFound(id))?;
+    let shorts = store.shorts(id)?;
+    let done = store
+        .jobs(id)?
+        .iter()
+        .any(|job| job.stage == "shorts" && job.status == JobStatus::Done);
+    Ok((shorts, done))
+}
+
+fn list_shorts(paths: &Paths, id: i64) -> Result<()> {
+    let (shorts, done) = stream_shorts(paths, id)?;
+    if shorts.is_empty() {
+        if done {
+            println!("#{id} has no shorts that scored high enough");
+            return Ok(());
+        }
+        bail!("#{id} has no shorts yet; run `berber run {id}`");
+    }
+    let censor = Settings::load(&paths.config_path())?.censor;
+    println!(
+        "{:>3}  {:>5}  {:<7}  {:<7}  {:>5}  {:<8}  TITLE",
+        "#", "SCORE", "START", "END", "LEN", "STATUS"
+    );
+    for short in &shorts {
+        let title = short.title.as_deref().unwrap_or("");
+        println!(
+            "{:>3}  {:>5}  {:<7}  {:<7}  {:>5}  {:<8}  {}",
+            short.position,
+            short
+                .score
+                .map_or_else(|| "-".into(), |s| format!("{s:.0}")),
+            hms(short.start_s),
+            hms(short.end_s),
+            minutes(short.duration()),
+            short.status.as_str(),
+            berber_core::censor::shown(title, censor)
+        );
+    }
+    Ok(())
+}
+
+fn show_short(paths: &Paths, id: i64, number: i64) -> Result<()> {
+    let (shorts, _) = stream_shorts(paths, id)?;
+    let Some(short) = shorts.iter().find(|short| short.position == number) else {
+        bail!("#{id} has no short {number}; list them with `berber shorts {id}`");
+    };
+    let censor = Settings::load(&paths.config_path())?.censor;
+    let shown =
+        |text: &Option<String>| berber_core::censor::shown(text.as_deref().unwrap_or(""), censor);
+    println!("{}  {}", short.position, shown(&short.title));
+    let score = short
+        .score
+        .map_or_else(|| "-".into(), |s| format!("{s:.0}/10"));
+    println!("  score     {score}");
+    match &short.reject_reason {
+        Some(reason) => println!("  status    {} ({reason})", short.status),
+        None => println!("  status    {}", short.status),
+    }
+    let ranges: Vec<String> = short
+        .ranges
+        .iter()
+        .map(|&(start, end)| format!("{} - {}", clock(start), clock(end)))
+        .collect();
+    println!(
+        "  ranges    {}  ({})",
+        ranges.join(", "),
+        minutes(short.duration())
+    );
+    if let Some(message) = &short.chat_message {
+        let at = short.start_s - message.offset_s;
+        let when = if at >= 0.0 {
+            format!("{at:.0} s before")
+        } else {
+            format!("{:.0} s after", -at)
+        };
+        println!(
+            "  chat      {}: {}  ({when})",
+            message.user,
+            berber_core::censor::shown(&message.text, censor)
+        );
+    }
+    if let Some(model) = &short.model {
+        let cost = short
+            .cost_usd
+            .map_or_else(String::new, |cost| format!(", ${cost:.2}"));
+        println!(
+            "  model     {model}, {} tokens in, {} out{cost}",
+            short.input_tokens, short.output_tokens
+        );
+    }
+    println!("  why       {}", short.why.as_deref().unwrap_or(""));
+    println!();
+    println!("{}", shown(&short.description));
+
+    let path = paths.transcript_path(id);
+    if path.exists() {
+        println!();
+        let words = moments::words(&transcript::read(&path)?);
+        for (i, &(start, end)) in short.ranges.iter().enumerate() {
+            if i > 0 {
+                let skipped = start - short.ranges[i - 1].1;
+                println!("  ... {skipped:.0} s left out ...");
+            }
+            let inside: Vec<moments::Word> = words
+                .iter()
+                .filter(|w| w.start >= start && w.end <= end)
+                .cloned()
+                .collect();
+            for line in moments::lines(&inside, 12.0) {
+                println!("{}  {}", hms(line.start), line.text);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `h:mm:ss.s`
+fn clock(seconds: f64) -> String {
+    moments::clock(seconds, true)
+}
+
+/// `m:ss`
+fn minutes(seconds: f64) -> String {
+    let total = seconds.round() as u64;
+    format!("{}:{:02}", total / 60, total % 60)
 }
 
 fn chat(paths: &Paths, id: i64, limit: Option<usize>) -> Result<()> {

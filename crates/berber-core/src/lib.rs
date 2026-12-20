@@ -3,14 +3,18 @@
 #[macro_use]
 mod text_enum;
 
+pub mod censor;
 pub mod chat;
 mod error;
 pub mod llm;
 pub mod models;
+pub mod moments;
 pub mod paths;
 pub mod pipeline;
 pub mod platform;
+pub mod profile;
 pub mod settings;
+pub mod signals;
 pub mod source;
 pub mod store;
 pub mod tools;

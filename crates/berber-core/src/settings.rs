@@ -91,7 +91,7 @@ impl LlmEffort {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub language: Language,
@@ -99,12 +99,37 @@ pub struct Settings {
     pub whisper_model: WhisperModel,
     pub llm: Llm,
     pub llm_model: LlmModel,
+    /// The cheaper model that reads the whole stream for candidate moments.
+    pub llm_find_model: LlmModel,
     pub llm_effort: LlmEffort,
+    /// Shorts scoring below this are dropped; unset means the profile's own threshold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<u8>,
+    /// Mask swear words in on-screen text: titles, descriptions, chat messages, captions.
+    pub censor: bool,
     /// The streamer's own names, projects and in-jokes, so speech recognition spells them right.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub vocabulary: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_dir: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: Language::default(),
+            profile: Profile::default(),
+            whisper_model: WhisperModel::default(),
+            llm: Llm::default(),
+            llm_model: LlmModel::default(),
+            llm_find_model: LlmModel::Haiku5_5,
+            llm_effort: LlmEffort::default(),
+            min_score: None,
+            censor: true,
+            vocabulary: Vec::new(),
+            output_dir: None,
+        }
+    }
 }
 
 impl Settings {
@@ -114,10 +139,19 @@ impl Settings {
         "whisper_model",
         "llm",
         "llm_model",
+        "llm_find_model",
         "llm_effort",
+        "min_score",
+        "censor",
         "vocabulary",
         "output_dir",
     ];
+
+    /// The score a short needs to be kept: the setting, or the profile's own threshold.
+    pub fn min_score(&self) -> u8 {
+        self.min_score
+            .unwrap_or_else(|| self.profile.spec().min_score)
+    }
 
     pub fn load(path: &Path) -> Result<Self> {
         let text = match fs::read_to_string(path) {
@@ -157,14 +191,17 @@ impl Settings {
             "whisper_model" => self.whisper_model.to_string(),
             "llm" => self.llm.to_string(),
             "llm_model" => self.llm_model.to_string(),
+            "llm_find_model" => self.llm_find_model.to_string(),
             "llm_effort" => self.llm_effort.to_string(),
+            "min_score" => self.min_score().to_string(),
+            "censor" => self.censor.to_string(),
             "vocabulary" => self.vocabulary.join(", "),
             "output_dir" => self.resolved_output_dir().display().to_string(),
             _ => return Err(Error::UnknownSetting(key.to_string())),
         })
     }
 
-    /// An empty `output_dir` value resets it to the default. `vocabulary` is a comma-separated
+    /// An empty `output_dir` or `min_score` value resets it to the default. `vocabulary` is a comma-separated
     /// list.
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
@@ -185,6 +222,32 @@ impl Settings {
             "llm" => self.llm = parse_value("llm", value, Llm::parse, Llm::NAMES)?,
             "llm_model" => {
                 self.llm_model = parse_value("llm_model", value, LlmModel::parse, LlmModel::NAMES)?
+            }
+            "llm_find_model" => {
+                self.llm_find_model =
+                    parse_value("llm_find_model", value, LlmModel::parse, LlmModel::NAMES)?
+            }
+            "min_score" if value.is_empty() => self.min_score = None,
+            "min_score" => {
+                self.min_score = Some(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|score| (1..=10).contains(score))
+                        .ok_or_else(|| Error::InvalidSetting {
+                            key: "min_score",
+                            value: value.to_string(),
+                            expected: "1, 2, 3, 4, 5, 6, 7, 8, 9, 10".into(),
+                        })?,
+                )
+            }
+            "censor" => {
+                self.censor = parse_value(
+                    "censor",
+                    value,
+                    |text| text.parse().ok(),
+                    &["true", "false"],
+                )?
             }
             "llm_effort" => {
                 self.llm_effort =
@@ -236,6 +299,10 @@ mod tests {
         assert_eq!(settings.llm, Llm::ClaudeCode);
         assert_eq!(settings.llm_model, LlmModel::Opus5_5);
         assert_eq!(settings.llm_effort, LlmEffort::Auto);
+        assert_eq!(settings.llm_find_model, LlmModel::Haiku5_5);
+        assert_eq!(settings.min_score, None);
+        assert_eq!(settings.min_score(), 7);
+        assert!(settings.censor);
         assert_eq!(settings.output_dir, None);
         assert!(settings.resolved_output_dir().ends_with("Berber"));
     }
@@ -288,6 +355,49 @@ mod tests {
         let settings = Settings::load(&path).unwrap();
         assert_eq!(settings.language, Language::English);
         assert_eq!(settings.profile, Profile::Software);
+    }
+
+    #[test]
+    fn moment_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "profile = \"gaming\"\n").unwrap();
+        let mut settings = Settings::load(&path).unwrap();
+        assert_eq!(
+            settings.llm_find_model,
+            LlmModel::Haiku5_5,
+            "not in the file"
+        );
+        assert!(settings.censor, "not in the file");
+        assert_eq!(settings.get("min_score").unwrap(), "7", "the profile's");
+
+        settings.set("llm_find_model", "claude-sonnet-5-5").unwrap();
+        settings.set("min_score", "8").unwrap();
+        settings.set("censor", "false").unwrap();
+        settings.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.llm_find_model, LlmModel::Sonnet5_5);
+        assert_eq!(loaded.min_score(), 8);
+        assert!(!loaded.censor);
+        assert_eq!(loaded.get("censor").unwrap(), "false");
+
+        let mut reset = loaded;
+        reset.set("min_score", "").unwrap();
+        assert_eq!(reset.min_score, None);
+        for bad in ["0", "11", "seven", "7.5"] {
+            assert!(
+                matches!(
+                    reset.set("min_score", bad),
+                    Err(Error::InvalidSetting {
+                        key: "min_score",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+        assert!(reset.set("censor", "yes").is_err());
+        assert!(reset.set("llm_find_model", "haiku").is_err());
     }
 
     #[test]

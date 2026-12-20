@@ -1,0 +1,963 @@
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::ask::{self, Connect, Spend};
+use super::{Stage, StageContext};
+use crate::chat::ChatMessage;
+use crate::llm::{Effort, Llm, Request, Structured, schema_for};
+use crate::moments::cut::{self, Ranges};
+use crate::moments::parts::{self, Parts};
+use crate::moments::{self, Candidate, Candidates, Timeline, Word, clock, parse_clock};
+use crate::profile::{CHAT_INSTRUCTION, CHECK_INSTRUCTION, PICK_INSTRUCTION, Spec};
+use crate::settings::{LlmEffort, LlmModel, Profile};
+use crate::signals::{self, Signals};
+use crate::store::NewShort;
+use crate::{Error, Result, chat, transcript};
+
+/// The longest line the cutting pass reads; shorter than for finding, so cuts can be precise.
+const LINE_S: f64 = 8.0;
+/// The completeness check also sees this much before the cut.
+const CHECK_BEFORE_S: f64 = 20.0;
+/// The check may move the start of a short only this much later.
+const CHECK_START_SLACK_S: f64 = 5.0;
+/// A short sharing more than this with a better one repeats it, and is left out.
+const REPEATS: f64 = 0.15;
+/// Chat this long before a short may hold the question it answers...
+const CHAT_BEFORE_S: f64 = 180.0;
+/// ...and a little after, as chat can run behind the stream.
+const CHAT_AFTER_S: f64 = 10.0;
+/// The most chat messages offered for one short: the latest before it.
+const CHAT_MAX: usize = 100;
+/// How much of the short's speech is shown when picking its chat message.
+const CHAT_CLIP_WORDS: usize = 120;
+
+/// Cuts a short from every candidate worth it: exact ranges moved onto sentence boundaries, a
+/// second look at whether the moment goes on, title, description and score; then picks the
+/// viewer message each short answers. Shorts scoring at least the threshold go to the store,
+/// best first, without repeats. Each cut is kept in `shorts.parts`, so a re-run pays only for
+/// what changed.
+pub struct Shorts {
+    connect: Connect,
+}
+
+impl Default for Shorts {
+    fn default() -> Self {
+        Self::new(ask::connect_from_settings())
+    }
+}
+
+impl Shorts {
+    pub fn new(connect: Connect) -> Self {
+        Self { connect }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct Clip {
+    pub keep: bool,
+    /// 1-10: how well the short works with zero context
+    pub score: u8,
+    pub ranges: Vec<RangeAnswer>,
+    /// Short title, at most about 60 characters
+    pub title: String,
+    /// One to three sentences for the post
+    pub description: String,
+    /// One sentence: why this cut
+    pub reason: String,
+}
+
+impl Structured for Clip {}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct RangeAnswer {
+    /// H:MM:SS.s
+    pub start: String,
+    /// H:MM:SS.s
+    pub end: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct Check {
+    pub complete: bool,
+    pub ranges: Vec<RangeAnswer>,
+    /// One sentence
+    pub reason: String,
+}
+
+impl Structured for Check {}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct ChatPick {
+    /// Number of the chat message being answered, or null
+    pub index: Option<u32>,
+    /// True only if the clip clearly responds to that message
+    pub confident: bool,
+    /// One short sentence
+    pub reason: String,
+}
+
+impl Structured for ChatPick {}
+
+/// What came of one candidate, as kept in `shorts.parts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Cut {
+    start: f64,
+    end: f64,
+    short: Option<CutShort>,
+    /// Why there is no short.
+    dropped: Option<String>,
+    spend: Spend,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct CutShort {
+    ranges: Ranges,
+    score: u8,
+    title: String,
+    description: String,
+    reason: String,
+    model: String,
+    /// The completeness check made it longer.
+    extended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ChatPart {
+    ranges: Ranges,
+    message: Option<ChatMessage>,
+    spend: Spend,
+}
+
+#[derive(Serialize)]
+struct Recipe<'a> {
+    profile: Profile,
+    model: LlmModel,
+    chat_model: LlmModel,
+    effort: LlmEffort,
+    prompts: String,
+    language: &'a str,
+    context_s: (f64, f64),
+    signals: u32,
+    transcript: &'a str,
+}
+
+/// What every cut needs to see.
+struct Material<'a> {
+    spec: &'static Spec,
+    words: &'a [Word],
+    timeline: &'a Timeline<'a>,
+    chat: &'a [ChatMessage],
+}
+
+impl Stage for Shorts {
+    fn name(&self) -> &'static str {
+        "shorts"
+    }
+
+    fn run(&self, ctx: &mut StageContext) -> Result<()> {
+        let id = ctx.stream().id;
+        let settings = ctx.settings().clone();
+        let paths = ctx.paths().clone();
+        let spec = settings.profile.spec();
+        let moments_path = paths.moments_path(id);
+        if !moments_path.is_file() {
+            return Err(Error::MissingFile(moments_path));
+        }
+        let found = Candidates::read(&moments_path)?;
+        let segments = transcript::read(&paths.transcript_path(id))?;
+        let meta = transcript::read_meta(&paths.transcript_meta_path(id)).ok();
+        let signals = Signals::read(&paths.signals_path(id))?;
+        let chat_path = paths.chat_path(id);
+        let messages = if chat_path.is_file() {
+            chat::read(&chat_path, None)?
+        } else {
+            Vec::new()
+        };
+        let viewers: Vec<ChatMessage> = messages
+            .iter()
+            .filter(|m| moments::is_viewer_message(m))
+            .cloned()
+            .collect();
+
+        let words = moments::words(&segments);
+        let timeline = Timeline::new(moments::lines(&words, LINE_S), &messages, Some(&signals));
+        let material = Material {
+            spec,
+            words: &words,
+            timeline: &timeline,
+            chat: &viewers,
+        };
+
+        let mut candidates: Vec<&Candidate> = found
+            .candidates
+            .iter()
+            .filter(|c| c.worth_cutting(spec.find_min_score))
+            .collect();
+        candidates.sort_by(|a, b| b.rank().total_cmp(&a.rank()));
+
+        let model = settings.llm_model;
+        let chat_model = settings.llm_find_model;
+        let pick_system = spec.pick_system(&found.language);
+        let check_system = spec.check_system(&found.language);
+        let chat_system = spec.chat_system(&found.language);
+        let recipe = Recipe {
+            profile: settings.profile,
+            model,
+            chat_model,
+            effort: settings.llm_effort,
+            prompts: parts::fingerprint(&[
+                &pick_system,
+                &check_system,
+                &chat_system,
+                PICK_INSTRUCTION,
+                CHECK_INSTRUCTION,
+                CHAT_INSTRUCTION,
+                &schema_for::<Clip>().to_string(),
+                &schema_for::<Check>().to_string(),
+                &schema_for::<ChatPick>().to_string(),
+            ]),
+            language: &found.language,
+            context_s: spec.context_s,
+            signals: signals::VERSION,
+            transcript: meta.as_ref().map_or("", |m| m.created_at.as_str()),
+        };
+        let parts = Parts::open(&paths.shorts_parts_dir(id), &recipe)?;
+        let cut_key = |c: &Candidate| format!("{:.1}-{:.1}", c.start, c.end);
+
+        let mut cuts: Vec<Option<Cut>> =
+            candidates.iter().map(|c| parts.get(&cut_key(c))).collect();
+        let todo: Vec<usize> = (0..candidates.len())
+            .filter(|&i| cuts[i].is_none())
+            .collect();
+        let steps = candidates.len().max(1) as f64;
+        let mut finished = candidates.len() - todo.len();
+        let progress =
+            |finished: usize| format!("{finished} of {} candidates cut", candidates.len());
+        ctx.progress(0.9 * finished as f64 / steps, Some(&progress(finished)))?;
+        if !todo.is_empty() {
+            let llm = (self.connect)(&settings, model)?.with_cancel(ctx.cancel_flag());
+            let systems = (pick_system.as_str(), check_system.as_str());
+            ask::in_parallel(
+                ctx,
+                &todo,
+                |&index| cut_candidate(&llm, systems, &material, candidates[index]),
+                |ctx, at, cut| {
+                    let index = todo[at];
+                    parts.save(&cut_key(candidates[index]), &cut)?;
+                    cuts[index] = Some(cut);
+                    finished += 1;
+                    ctx.progress(0.9 * finished as f64 / steps, Some(&progress(finished)))
+                },
+            )?;
+        }
+
+        let mut spend = Spend::default();
+        let mut good: Vec<(f64, &CutShort, &Cut)> = Vec::new();
+        for (candidate, cut) in candidates.iter().zip(&cuts) {
+            let Some(cut) = cut else { continue };
+            spend.add(cut.spend);
+            if let Some(short) = &cut.short
+                && short.score >= settings.min_score()
+            {
+                good.push((f64::from(short.score) + candidate.rank(), short, cut));
+            }
+        }
+        good.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut picked: Vec<(&CutShort, &Cut)> = Vec::new();
+        for (_, short, cut) in good {
+            if picked
+                .iter()
+                .all(|(other, _)| cut::overlap(&short.ranges, &other.ranges) < REPEATS)
+            {
+                picked.push((short, cut));
+            }
+        }
+
+        let chat_key = |ranges: &Ranges| {
+            let ranges = serde_json::to_string(ranges).expect("numbers serialize");
+            format!("chat-{}", parts::fingerprint(&[&ranges]))
+        };
+        let mut chats: Vec<Option<ChatPart>> = picked
+            .iter()
+            .map(|(short, _)| parts.get(&chat_key(&short.ranges)))
+            .collect();
+        let todo: Vec<usize> = (0..picked.len()).filter(|&i| chats[i].is_none()).collect();
+        if !todo.is_empty() {
+            ctx.progress(0.9, Some("finding the chat messages shorts answer"))?;
+            let llm = (self.connect)(&settings, chat_model)?.with_cancel(ctx.cancel_flag());
+            ask::in_parallel(
+                ctx,
+                &todo,
+                |&index| {
+                    let (short, _) = picked[index];
+                    find_chat(&llm, &chat_system, &material, short)
+                },
+                |_, at, part| {
+                    let index = todo[at];
+                    parts.save(&chat_key(&part.ranges), &part)?;
+                    chats[index] = Some(part);
+                    Ok(())
+                },
+            )?;
+        }
+
+        let mut shorts = Vec::with_capacity(picked.len());
+        for ((short, cut), chat) in picked.iter().zip(chats) {
+            let mut cost = cut.spend;
+            let message = chat.and_then(|chat| {
+                cost.add(chat.spend);
+                spend.add(chat.spend);
+                chat.message
+            });
+            shorts.push(NewShort {
+                ranges: short.ranges.clone(),
+                score: f64::from(short.score),
+                title: short.title.clone(),
+                description: short.description.clone(),
+                why: short.reason.clone(),
+                chat_message: message,
+                model: short.model.clone(),
+                input_tokens: cost.total_input(),
+                output_tokens: cost.output_tokens,
+                cost_usd: (cost.cost_usd > 0.0).then_some(cost.cost_usd),
+            });
+        }
+        let sync = ctx.store().sync_shorts(id, &shorts)?;
+        ask::record_usage(&paths.usage_path(id), self.name(), spend)?;
+        let summary = format!(
+            "{} shorts from {} candidates ({} new, {} updated, {} removed, {} kept as decided); {}",
+            shorts.len(),
+            candidates.len(),
+            sync.added,
+            sync.updated,
+            sync.removed,
+            sync.decided,
+            spend.summary()
+        );
+        ctx.progress(1.0, Some(&summary))
+    }
+}
+
+fn cut_candidate(
+    llm: &Llm,
+    (pick_system, check_system): (&str, &str),
+    material: &Material<'_>,
+    candidate: &Candidate,
+) -> Result<Cut> {
+    let spec = material.spec;
+    let mut cut = Cut {
+        start: candidate.start,
+        end: candidate.end,
+        short: None,
+        dropped: None,
+        spend: Spend::default(),
+    };
+    let dropped = |mut cut: Cut, why: String| {
+        cut.dropped = Some(why);
+        Ok(cut)
+    };
+    let (before, after) = spec.context_s;
+    let (from, to) = ((candidate.start - before).max(0.0), candidate.end + after);
+    let context = format!(
+        "Candidate moment: {} ({}, {} to {}). {}\n\n{}",
+        candidate.topic,
+        candidate.kind,
+        clock(candidate.start, false),
+        clock(candidate.end, false),
+        candidate.why,
+        material.timeline.render(from, to, true)
+    );
+    let request = Request::<Clip>::new(pick_system, PICK_INSTRUCTION)
+        .context(context)
+        .effort(Effort::High);
+    let Some(answer) = ask::soft(llm.ask(&request))? else {
+        return dropped(cut, "Claude gave no usable answer".into());
+    };
+    cut.spend.add(Spend::of(&answer));
+    let clip = answer.value;
+    if !clip.keep {
+        return dropped(
+            cut,
+            format!("not kept ({}/10): {}", clip.score, clip.reason),
+        );
+    }
+    let Some(ranges) = parse_ranges(&clip.ranges) else {
+        return dropped(cut, "unreadable ranges".into());
+    };
+    let ranges = cut::tidy(&cut::snap(&ranges, material.words), material.words);
+    if ranges.is_empty() {
+        return dropped(cut, "no speech in the ranges".into());
+    }
+    let (ranges, extended) = complete(
+        llm,
+        check_system,
+        material,
+        &clip.title,
+        ranges,
+        &mut cut.spend,
+    )?;
+    let duration = cut::duration(&ranges);
+    if duration < spec.hard_min_s || duration > spec.short_s.1 {
+        return dropped(cut, format!("{duration:.0} s long"));
+    }
+    if cut::too_stitched(&ranges) {
+        return dropped(cut, format!("too stitched ({} parts)", ranges.len()));
+    }
+    cut.short = Some(CutShort {
+        ranges,
+        score: clip.score.clamp(1, 10),
+        title: clip.title.trim().to_string(),
+        description: clip.description.trim().to_string(),
+        reason: clip.reason.trim().to_string(),
+        model: answer.model,
+        extended,
+    });
+    Ok(cut)
+}
+
+/// The ranges in seconds, in order, without empty ones; `None` if a time cannot be read.
+fn parse_ranges(ranges: &[RangeAnswer]) -> Option<Ranges> {
+    let mut parsed = ranges
+        .iter()
+        .map(|r| Some((parse_clock(&r.start)?, parse_clock(&r.end)?)))
+        .collect::<Option<Ranges>>()?;
+    parsed.retain(|(start, end)| end > start);
+    parsed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(parsed)
+}
+
+/// A second look: does the moment go on after the cut? If so, the cut grows once, unless the
+/// fuller version breaks the rules; then the cut stays as it was.
+fn complete(
+    llm: &Llm,
+    system: &str,
+    material: &Material<'_>,
+    title: &str,
+    ranges: Ranges,
+    spend: &mut Spend,
+) -> Result<(Ranges, bool)> {
+    let spec = material.spec;
+    let (start, end) = cut::span(&ranges);
+    let rows: Vec<String> = material
+        .timeline
+        .rows(
+            (start - CHECK_BEFORE_S).max(0.0),
+            end + spec.context_s.1,
+            true,
+        )
+        .into_iter()
+        .map(|(at, text)| {
+            let kept = ranges.iter().any(|&(x, y)| x - 0.5 <= at && at <= y);
+            format!("{}{text}", if kept { ">> " } else { "   " })
+        })
+        .collect();
+    let current: Vec<String> = ranges
+        .iter()
+        .map(|&(x, y)| format!("{}-{}", clock(x, true), clock(y, true)))
+        .collect();
+    let context = format!(
+        "SHORT: {title}\nCURRENT RANGES: {}\n\n{}",
+        current.join(", "),
+        rows.join("\n")
+    );
+    let request = Request::<Check>::new(system, CHECK_INSTRUCTION)
+        .context(context)
+        .effort(Effort::High);
+    let Some(answer) = ask::soft(llm.ask(&request))? else {
+        return Ok((ranges, false));
+    };
+    spend.add(Spend::of(&answer));
+    if answer.value.complete {
+        return Ok((ranges, false));
+    }
+    let Some(longer) = parse_ranges(&answer.value.ranges) else {
+        return Ok((ranges, false));
+    };
+    let longer = cut::tidy(&cut::snap(&longer, material.words), material.words);
+    let breaks_rules = longer
+        .first()
+        .is_none_or(|first| first.0 > start + CHECK_START_SLACK_S)
+        || cut::duration(&longer) > spec.short_s.1
+        || cut::too_stitched(&longer);
+    if breaks_rules || cut::same_ranges(&longer, &ranges) {
+        return Ok((ranges, false));
+    }
+    Ok((longer, true))
+}
+
+/// Asks which viewer message, if any, the short answers. The model only picks one by number;
+/// the message kept is always the one written in chat.
+fn find_chat(
+    llm: &Llm,
+    system: &str,
+    material: &Material<'_>,
+    short: &CutShort,
+) -> Result<ChatPart> {
+    let mut part = ChatPart {
+        ranges: short.ranges.clone(),
+        message: None,
+        spend: Spend::default(),
+    };
+    let (start, _) = cut::span(&short.ranges);
+    let near: Vec<&ChatMessage> = material
+        .chat
+        .iter()
+        .filter(|m| (start - CHAT_BEFORE_S..=start + CHAT_AFTER_S).contains(&m.offset_s))
+        .collect();
+    let near = &near[near.len().saturating_sub(CHAT_MAX)..];
+    if near.is_empty() {
+        return Ok(part);
+    }
+    let said: Vec<&str> = material
+        .words
+        .iter()
+        .filter(|w| {
+            short
+                .ranges
+                .iter()
+                .any(|&(x, y)| w.start >= x && w.end <= y)
+        })
+        .take(CHAT_CLIP_WORDS)
+        .map(|w| w.text.as_str())
+        .collect();
+    let listing: Vec<String> = near
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let when = if m.offset_s <= start {
+                format!("{:.0}s before", start - m.offset_s)
+            } else {
+                format!("{:.0}s after", m.offset_s - start)
+            };
+            let text: Vec<&str> = m.text.split_whitespace().collect();
+            format!("{i}. [{when}] {}: {}", m.user, text.join(" "))
+        })
+        .collect();
+    let context = format!(
+        "CLIP TITLE: {}\n\nWHAT THE STREAMER SAYS AT THE START:\n{}\n\nCHAT MESSAGES:\n{}",
+        short.title,
+        said.join(" "),
+        listing.join("\n")
+    );
+    let request = Request::<ChatPick>::new(system, CHAT_INSTRUCTION)
+        .context(context)
+        .effort(Effort::Medium)
+        .max_tokens(4_000);
+    let Some(answer) = ask::soft(llm.ask(&request))? else {
+        return Ok(part);
+    };
+    part.spend = Spend::of(&answer);
+    let pick = answer.value;
+    if pick.confident
+        && let Some(index) = pick.index
+    {
+        part.message = near.get(index as usize).map(|m| (*m).clone());
+    }
+    Ok(part)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::llm::{Prompt, Provider, Reply, Usage};
+    use crate::pipeline::{Cancel, Env, Moments, Outcome, Pipeline, Signals as SignalsStage};
+    use crate::settings::{Llm as LlmKind, Profile, Settings, WhisperModel};
+    use crate::store::ShortStatus;
+    use crate::tools::Platform;
+    use crate::transcript::{Meta, Segment, word as transcript_word};
+    use crate::{Paths, Source, Store, Tools};
+
+    type Calls = Arc<Mutex<Vec<(LlmModel, &'static str, String)>>>;
+
+    /// Answers like Claude would, from canned replies picked by the shape asked for.
+    struct Scripted {
+        model: LlmModel,
+        calls: Calls,
+        /// How many find questions still get an empty answer.
+        empty_finds: Arc<AtomicUsize>,
+    }
+
+    impl Provider for Scripted {
+        fn kind(&self) -> LlmKind {
+            LlmKind::ApiKey
+        }
+
+        fn model(&self) -> LlmModel {
+            self.model
+        }
+
+        fn send(&self, prompt: Prompt<'_>, _: &Cancel) -> Result<Reply> {
+            let context = prompt.context.join("\n");
+            let fields = &prompt.schema["properties"];
+            let (kind, json) = if fields.get("segments").is_some() {
+                let empty = self
+                    .empty_finds
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_ok();
+                (
+                    "find",
+                    if empty {
+                        json!({"segments": []})
+                    } else {
+                        find_answer()
+                    },
+                )
+            } else if fields.get("keep").is_some() {
+                ("pick", pick_answer(&context))
+            } else if fields.get("complete").is_some() {
+                ("check", check_answer(&context))
+            } else {
+                ("chat", chat_answer(&context))
+            };
+            self.calls
+                .lock()
+                .unwrap()
+                .push((self.model, kind, prompt.system.to_string()));
+            Ok(Reply {
+                json,
+                usage: Usage {
+                    input_tokens: 1000,
+                    output_tokens: 100,
+                    ..Usage::default()
+                },
+                model: self.model.to_string(),
+                stop_reason: "end_turn".into(),
+                cost_usd: Some(0.01),
+            })
+        }
+    }
+
+    fn find_answer() -> Value {
+        json!({"segments": [
+            {"start": "0:00:55", "end": "0:02:30", "topic": "Rust neden zor", "kind": "chat_answer",
+             "score": 8, "why": "sohbetten gelen soruya net cevap"},
+            {"start": "0:03:00", "end": "0:03:50", "topic": "kahve molası", "kind": "other",
+             "score": 4, "why": "boş muhabbet"},
+            {"start": "0:04:00", "end": "0:04:45", "topic": "test yazmak", "kind": "opinion",
+             "score": 7, "why": "fikir var ama zayıf"},
+        ]})
+    }
+
+    fn pick_answer(context: &str) -> Value {
+        if context.contains("Rust neden zor") {
+            json!({"keep": true, "score": 8,
+                   "ranges": [{"start": "0:01:01.0", "end": "0:02:12.0"}],
+                   "title": "Rust neden zor? Borrow checker'ı anlamak", "description": "Bir izleyicinin sorusuna cevap.",
+                   "reason": "Soru ve cevap tek başına anlaşılıyor."})
+        } else {
+            json!({"keep": true, "score": 6,
+                   "ranges": [{"start": "0:04:00.0", "end": "0:04:40.0"}],
+                   "title": "Test yazın", "description": "Kısa bir tavsiye.",
+                   "reason": "Bağlamsız zayıf."})
+        }
+    }
+
+    fn check_answer(context: &str) -> Value {
+        if !context.contains("SHORT: Rust") {
+            return json!({"complete": true, "ranges": [], "reason": "Tamam."});
+        }
+        assert!(
+            context.contains(">> [0:01:"),
+            "kept lines are marked:\n{context}"
+        );
+        assert!(
+            context.contains("   [0:02:4"),
+            "what follows is not:\n{context}"
+        );
+        json!({"complete": false,
+               "ranges": [{"start": "0:01:01.0", "end": "0:02:28.0"}],
+               "reason": "Konu biraz daha sürüyor."})
+    }
+
+    fn chat_answer(context: &str) -> Value {
+        let index = context
+            .lines()
+            .find(|line| line.contains("rust neden"))
+            .and_then(|line| line.split('.').next())
+            .and_then(|n| n.parse::<u32>().ok());
+        json!({"index": index, "confident": true, "reason": "Soruyu okuyup cevaplıyor."})
+    }
+
+    struct Setup {
+        _home: tempfile::TempDir,
+        store: Store,
+        paths: Paths,
+        tools: Tools,
+        settings: Settings,
+        id: i64,
+        calls: Calls,
+        empty_finds: Arc<AtomicUsize>,
+    }
+
+    impl Setup {
+        /// Five minutes of a made-up Turkish stream: talk all along with a pause, a chat
+        /// question before the first topic and a burst of chat after it.
+        fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let paths = Paths::portable(home.path());
+            let store = Store::open_in_memory().unwrap();
+            let id = store
+                .add_stream(&Source::Twitch {
+                    vod_id: "1234567890".into(),
+                })
+                .unwrap()
+                .stream
+                .id;
+            paths.stream_dir(id).unwrap();
+
+            let sentence = [
+                "Bugün",
+                "Rust'ta",
+                "borrow",
+                "checker",
+                "ile",
+                "uğraşıyoruz",
+                "arkadaşlar.",
+            ];
+            let mut segments = Vec::new();
+            let mut at = 10.0;
+            while at < 290.0 {
+                if (180.0..200.0).contains(&at) {
+                    at = 200.0;
+                }
+                let words = sentence
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| {
+                        let start = at + i as f64 * 0.5;
+                        transcript_word(start, start + 0.4, w)
+                    })
+                    .collect();
+                segments.push(Segment::from_words(words, "tr").unwrap());
+                at += 4.0;
+            }
+            transcript::write(&paths.transcript_path(id), &segments).unwrap();
+            transcript::write_meta(
+                &paths.transcript_meta_path(id),
+                &Meta {
+                    model: WhisperModel::Balanced,
+                    model_file: "ggml-test.bin".into(),
+                    primary: "tr".into(),
+                    languages: [("tr".to_string(), 250.0)].into(),
+                    duration_s: 300.0,
+                    backend: "cpu".into(),
+                    created_at: "2026-12-20T10:00:00Z".into(),
+                },
+            )
+            .unwrap();
+
+            let message = |offset_s: f64, user: &str, text: &str| ChatMessage {
+                offset_s,
+                user: user.into(),
+                color: None,
+                text: text.into(),
+                badges: Vec::new(),
+                emotes: Vec::new(),
+            };
+            let mut messages = vec![
+                message(30.0, "viewer_two", "selam"),
+                message(50.0, "viewer_one", "hocam rust neden bu kadar zor?"),
+                message(52.0, "Nightbot", "takip etmeyi unutmayın"),
+            ];
+            messages.extend((0..10).map(|i| message(100.0 + f64::from(i), "viewer_three", "KEKW")));
+            chat::write(&paths.chat_path(id), &messages).unwrap();
+
+            let samples: Vec<i16> = (0..300 * 16_000)
+                .map(|i| if (i / 8) % 2 == 0 { 800 } else { -800 })
+                .collect();
+            crate::transcript::wav::write_test_wav(&paths.audio_path(id), &samples, false);
+
+            let tools = Tools::with(home.path().join("tools"), None, Platform::current());
+            Self {
+                _home: home,
+                store,
+                paths,
+                tools,
+                settings: Settings::default(),
+                id,
+                calls: Arc::default(),
+                empty_finds: Arc::default(),
+            }
+        }
+
+        fn run(&self) -> Outcome {
+            let calls = self.calls.clone();
+            let empty_finds = self.empty_finds.clone();
+            let connect: Connect = Arc::new(move |_, model| {
+                Ok(Llm::new(Box::new(Scripted {
+                    model,
+                    calls: calls.clone(),
+                    empty_finds: empty_finds.clone(),
+                })))
+            });
+            let pipeline = Pipeline::new(vec![
+                Box::new(SignalsStage),
+                Box::new(Moments::new(connect.clone())),
+                Box::new(Shorts::new(connect)),
+            ]);
+            let env = Env {
+                store: &self.store,
+                paths: &self.paths,
+                tools: &self.tools,
+                settings: &self.settings,
+            };
+            pipeline
+                .run_stream(env, self.id, &Cancel::default(), &mut |_| {})
+                .unwrap()
+        }
+
+        fn redo(&self, stages: &[&str]) {
+            for stage in stages {
+                self.store.reset_job(self.id, stage).unwrap();
+            }
+        }
+
+        fn kinds(&self) -> Vec<(LlmModel, &'static str)> {
+            let mut kinds: Vec<_> = self
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(model, kind, _)| (*model, *kind))
+                .collect();
+            kinds.sort_by_key(|(_, kind)| *kind);
+            self.calls.lock().unwrap().clear();
+            kinds
+        }
+    }
+
+    #[test]
+    fn finds_cuts_and_stores_shorts_then_reuses_answers() {
+        let setup = Setup::new();
+        assert_eq!(setup.run(), Outcome::Done);
+
+        let signals = Signals::read(&setup.paths.signals_path(setup.id)).unwrap();
+        assert_eq!(signals.bursts().len(), 1);
+
+        let found = Candidates::read(&setup.paths.moments_path(setup.id)).unwrap();
+        assert_eq!(found.language, "tr");
+        assert_eq!(found.candidates.len(), 3);
+        assert!(found.candidates[0].signal > 0.0, "the chat burst counts");
+
+        let (haiku, opus) = (LlmModel::Haiku5_5, LlmModel::Opus5_5);
+        assert_eq!(
+            setup.kinds(),
+            [
+                (haiku, "chat"),
+                (opus, "check"),
+                (opus, "check"),
+                (haiku, "find"),
+                (opus, "pick"),
+                (opus, "pick"),
+            ],
+            "the low-scored candidate is not cut; the one scoring 6 gets no chat call"
+        );
+
+        let shorts = setup.store.shorts(setup.id).unwrap();
+        assert_eq!(shorts.len(), 1, "{shorts:?}");
+        let short = &shorts[0];
+        assert_eq!(
+            short.title.as_deref(),
+            Some("Rust neden zor? Borrow checker'ı anlamak")
+        );
+        assert_eq!(short.score, Some(8.0));
+        assert_eq!(short.ranges.len(), 1);
+        let (start, end) = short.ranges[0];
+        assert!(
+            (start - 57.85).abs() < 1e-6,
+            "back to the sentence start: {start}"
+        );
+        assert!((end - 149.7).abs() < 1e-6, "the check extended it: {end}");
+        let message = short.chat_message.as_ref().unwrap();
+        assert_eq!(message.user, "viewer_one");
+        assert_eq!(short.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(short.input_tokens, 3000);
+
+        let usage = ask::read_usage(&setup.paths.usage_path(setup.id));
+        assert_eq!(usage["moments"].calls, 1);
+        assert_eq!(usage["shorts"].calls, 5);
+
+        setup
+            .store
+            .set_short_status(short.id, ShortStatus::Approved, None)
+            .unwrap();
+        setup.redo(&["moments", "shorts"]);
+        assert_eq!(setup.run(), Outcome::Done);
+        assert!(setup.kinds().is_empty(), "every answer is reused");
+        let again = setup.store.shorts(setup.id).unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(
+            (again[0].id, again[0].status),
+            (short.id, ShortStatus::Approved)
+        );
+    }
+
+    #[test]
+    fn another_profile_or_model_asks_again() {
+        let mut setup = Setup::new();
+        assert_eq!(setup.run(), Outcome::Done);
+        setup.kinds();
+
+        setup.settings.profile = Profile::JustChatting;
+        setup.redo(&["moments", "shorts"]);
+        assert_eq!(setup.run(), Outcome::Done);
+        let kinds = setup.kinds();
+        assert!(kinds.contains(&(LlmModel::Haiku5_5, "find")), "{kinds:?}");
+        assert!(kinds.contains(&(LlmModel::Opus5_5, "pick")), "{kinds:?}");
+
+        setup.settings.llm_model = LlmModel::Sonnet5_5;
+        setup.redo(&["moments", "shorts"]);
+        assert_eq!(setup.run(), Outcome::Done);
+        let kinds = setup.kinds();
+        assert!(
+            !kinds.iter().any(|(_, kind)| *kind == "find"),
+            "the find model did not change"
+        );
+        assert!(kinds.contains(&(LlmModel::Sonnet5_5, "pick")), "{kinds:?}");
+        assert_eq!(
+            setup.store.shorts(setup.id).unwrap().len(),
+            1,
+            "no duplicates"
+        );
+    }
+
+    #[test]
+    fn find_prompt_shows_signals_inline() {
+        let setup = Setup::new();
+        assert_eq!(setup.run(), Outcome::Done);
+        let calls = setup.calls.lock().unwrap();
+        let (_, _, system) = calls.iter().find(|(_, kind, _)| *kind == "find").unwrap();
+        assert!(system.contains("chat burst"), "{system}");
+        assert!(system.contains("in Turkish"), "{system}");
+    }
+
+    #[test]
+    fn a_talkative_window_with_nothing_found_is_asked_once_more() {
+        let setup = Setup::new();
+        setup.empty_finds.store(1, Ordering::Relaxed);
+        assert_eq!(setup.run(), Outcome::Done);
+        let finds = setup
+            .kinds()
+            .iter()
+            .filter(|(_, kind)| *kind == "find")
+            .count();
+        assert_eq!(finds, 2);
+        assert_eq!(setup.store.shorts(setup.id).unwrap().len(), 1);
+
+        let setup = Setup::new();
+        setup.empty_finds.store(5, Ordering::Relaxed);
+        assert_eq!(setup.run(), Outcome::Done);
+        let kinds = setup.kinds();
+        assert_eq!(
+            kinds,
+            [(LlmModel::Haiku5_5, "find"); 2],
+            "only twice, then nothing to cut"
+        );
+        assert!(setup.store.shorts(setup.id).unwrap().is_empty());
+    }
+}

@@ -2,10 +2,13 @@ use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::chat::ChatMessage;
+use crate::moments::cut::{self, Ranges};
 use crate::source::Source;
 use crate::{Error, Result};
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE streams (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source_kind TEXT NOT NULL CHECK (source_kind IN ('twitch', 'file')),
@@ -47,7 +50,16 @@ CREATE TABLE shorts (
 );
 
 CREATE INDEX shorts_stream ON shorts (stream_id, position);
-"#];
+"#,
+    r#"
+ALTER TABLE shorts ADD COLUMN ranges TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE shorts ADD COLUMN chat_message TEXT;
+ALTER TABLE shorts ADD COLUMN model TEXT;
+ALTER TABLE shorts ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE shorts ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE shorts ADD COLUMN cost_usd REAL;
+"#,
+];
 
 text_enum! {
     pub enum StreamStatus {
@@ -114,6 +126,48 @@ pub struct Short {
     pub reject_reason: Option<String>,
     pub shared: bool,
     pub created_at: String,
+    /// The parts of the stream the short is made of, in order; `start_s` and `end_s` span them.
+    pub ranges: Ranges,
+    /// The viewer message the short answers, as written in chat.
+    pub chat_message: Option<ChatMessage>,
+    /// The model that cut the short.
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
+impl Short {
+    pub fn duration(&self) -> f64 {
+        cut::duration(&self.ranges)
+    }
+}
+
+/// A short as the pipeline makes it, before it is stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewShort {
+    pub ranges: Ranges,
+    pub score: f64,
+    pub title: String,
+    pub description: String,
+    pub why: String,
+    pub chat_message: Option<ChatMessage>,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
+/// What storing a fresh set of shorts did to the ones already there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShortsSync {
+    pub added: usize,
+    /// Pending shorts cut again exactly the same way, updated in place.
+    pub updated: usize,
+    /// Approved or rejected shorts, left as the user decided.
+    pub decided: usize,
+    /// Pending shorts the new run no longer makes.
+    pub removed: usize,
 }
 
 impl TryFrom<&Row<'_>> for Stream {
@@ -167,8 +221,35 @@ impl TryFrom<&Row<'_>> for Short {
             reject_reason: row.get("reject_reason")?,
             shared: row.get("shared")?,
             created_at: row.get("created_at")?,
+            ranges: json_column(row, "ranges")?,
+            chat_message: row
+                .get::<_, Option<String>>("chat_message")?
+                .map(|text| parse_json(&text, "chat_message"))
+                .transpose()?,
+            model: row.get("model")?,
+            input_tokens: row.get::<_, i64>("input_tokens")?.max(0) as u64,
+            output_tokens: row.get::<_, i64>("output_tokens")?.max(0) as u64,
+            cost_usd: row.get("cost_usd")?,
         })
     }
+}
+
+fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
+    parse_json(&row.get::<_, String>(column)?, column)
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(text: &str, column: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(text).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            format!("{column}: {err}").into(),
+        )
+    })
+}
+
+fn to_json(value: &impl serde::Serialize) -> String {
+    serde_json::to_string(value).expect("plain data serializes")
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -342,6 +423,126 @@ impl Store {
         Ok(())
     }
 
+    /// Puts a stage back to `pending`, so the next run does it again.
+    pub fn reset_job(&self, stream_id: i64, stage: &str) -> Result<()> {
+        self.set_job_status(stream_id, stage, JobStatus::Pending, None)?;
+        self.set_job_progress(stream_id, stage, 0.0)
+    }
+
+    /// In the order they are listed: by `position`, which never changes once given.
+    pub fn shorts(&self, stream_id: i64) -> Result<Vec<Short>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM shorts WHERE stream_id = ?1 ORDER BY position, id")?;
+        let shorts = stmt
+            .query_map([stream_id], |row| Short::try_from(row))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(shorts)
+    }
+
+    pub fn set_short_status(
+        &self,
+        id: i64,
+        status: ShortStatus,
+        reject_reason: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE shorts SET status = ?2, reject_reason = ?3 WHERE id = ?1",
+            params![id, status, reject_reason],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces the stream's pending shorts with `shorts`, given best first. A pending short
+    /// cut exactly the same way again keeps its id and number; approved and rejected shorts
+    /// are never touched, and a new short that mostly repeats one of them is left out, so a
+    /// rejected moment does not come back. New shorts are numbered after the existing ones.
+    pub fn sync_shorts(&self, stream_id: i64, shorts: &[NewShort]) -> Result<ShortsSync> {
+        let existing = self.shorts(stream_id)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let mut sync = ShortsSync::default();
+        let mut next = existing.iter().map(|s| s.position).max().unwrap_or(0) + 1;
+        let mut kept = Vec::new();
+        for short in shorts {
+            let same = existing
+                .iter()
+                .find(|old| cut::same_ranges(&old.ranges, &short.ranges));
+            let decided = |old: &&Short| old.status != ShortStatus::Pending;
+            if same.is_some_and(|old| decided(&old))
+                || existing
+                    .iter()
+                    .filter(decided)
+                    .any(|old| cut::overlap(&old.ranges, &short.ranges) >= REPEATS)
+            {
+                continue;
+            }
+            let (start, end) = cut::span(&short.ranges);
+            let values = params![
+                stream_id,
+                start,
+                end,
+                short.score,
+                short.title,
+                short.description,
+                short.why,
+                to_json(&short.ranges),
+                short.chat_message.as_ref().map(to_json),
+                short.model,
+                short.input_tokens as i64,
+                short.output_tokens as i64,
+                short.cost_usd,
+            ];
+            match same {
+                Some(old) => {
+                    tx.execute(
+                        "UPDATE shorts SET stream_id = ?1, start_s = ?2, end_s = ?3, score = ?4,
+                            title = ?5, description = ?6, why = ?7, ranges = ?8,
+                            chat_message = ?9, model = ?10, input_tokens = ?11,
+                            output_tokens = ?12, cost_usd = ?13
+                         WHERE id = ?14",
+                        rusqlite::params_from_iter(
+                            values
+                                .iter()
+                                .copied()
+                                .chain([&old.id as &dyn rusqlite::ToSql]),
+                        ),
+                    )?;
+                    kept.push(old.id);
+                    sync.updated += 1;
+                }
+                None => {
+                    let id: i64 = tx.query_row(
+                        "INSERT INTO shorts (stream_id, start_s, end_s, score, title, description,
+                            why, ranges, chat_message, model, input_tokens, output_tokens,
+                            cost_usd, position)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                         RETURNING id",
+                        rusqlite::params_from_iter(
+                            values
+                                .iter()
+                                .copied()
+                                .chain([&next as &dyn rusqlite::ToSql]),
+                        ),
+                        |row| row.get(0),
+                    )?;
+                    kept.push(id);
+                    next += 1;
+                    sync.added += 1;
+                }
+            }
+        }
+        for old in &existing {
+            if old.status != ShortStatus::Pending {
+                sync.decided += 1;
+            } else if !kept.contains(&old.id) {
+                tx.execute("DELETE FROM shorts WHERE id = ?1", [old.id])?;
+                sync.removed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(sync)
+    }
+
     /// For startup: work left `running` by a crash goes back to the queue. Returns how many jobs were reset.
     pub fn reset_running(&self) -> Result<usize> {
         let jobs = self.conn.execute(
@@ -355,6 +556,9 @@ impl Store {
         Ok(jobs)
     }
 }
+
+/// A new short showing this much of a decided one is the same moment.
+const REPEATS: f64 = 0.5;
 
 fn migrate(conn: &mut Connection) -> Result<()> {
     let found: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -642,5 +846,139 @@ mod tests {
         let insert = "INSERT INTO jobs (stream_id, stage) VALUES (?1, 'transcribe')";
         store.conn.execute(insert, [id]).unwrap();
         assert!(store.conn.execute(insert, [id]).is_err());
+    }
+
+    fn new_short(ranges: &[(f64, f64)], title: &str) -> NewShort {
+        NewShort {
+            ranges: ranges.to_vec(),
+            score: 8.0,
+            title: title.into(),
+            description: "açıklama".into(),
+            why: "net bir görüş".into(),
+            chat_message: None,
+            model: "claude-opus-5-5".into(),
+            input_tokens: 1200,
+            output_tokens: 300,
+            cost_usd: Some(0.05),
+        }
+    }
+
+    #[test]
+    fn an_older_database_gains_the_new_short_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("berber.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute(
+            "INSERT INTO streams (source_kind, source_ref) VALUES ('twitch', '1234567890')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO shorts (stream_id, position, start_s, end_s, status) VALUES (1, 1, 10, 70, 'approved')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(user_version(&store), MIGRATIONS.len() as i64);
+        let shorts = store.shorts(1).unwrap();
+        assert_eq!(shorts.len(), 1);
+        let short = &shorts[0];
+        assert_eq!(short.status, ShortStatus::Approved);
+        assert!(short.ranges.is_empty());
+        assert_eq!(short.chat_message, None);
+        assert_eq!((short.input_tokens, short.output_tokens), (0, 0));
+    }
+
+    #[test]
+    fn shorts_roundtrip_with_ranges_and_chat_message() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.add_stream(&twitch("1")).unwrap().stream.id;
+        let mut short = new_short(&[(100.0, 160.0), (200.5, 230.0)], "Rust mı Go mu?");
+        short.chat_message = Some(ChatMessage {
+            offset_s: 95.0,
+            user: "viewer_one".into(),
+            color: Some("#FF0000".into()),
+            text: "hocam rust mı go mu".into(),
+            badges: Vec::new(),
+            emotes: Vec::new(),
+        });
+        let sync = store.sync_shorts(id, &[short.clone()]).unwrap();
+        assert_eq!(sync.added, 1);
+        let stored = store.shorts(id).unwrap().remove(0);
+        assert_eq!((stored.start_s, stored.end_s), (100.0, 230.0));
+        assert_eq!(stored.ranges, short.ranges);
+        assert_eq!(stored.duration(), 89.5);
+        assert_eq!(stored.chat_message, short.chat_message);
+        assert_eq!(stored.title.as_deref(), Some("Rust mı Go mu?"));
+        assert_eq!(stored.why.as_deref(), Some("net bir görüş"));
+        assert_eq!(stored.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!((stored.input_tokens, stored.output_tokens), (1200, 300));
+        assert_eq!(stored.cost_usd, Some(0.05));
+        assert_eq!(stored.position, 1);
+        assert_eq!(stored.status, ShortStatus::Pending);
+    }
+
+    #[test]
+    fn a_rerun_keeps_decisions_and_numbers_and_does_not_duplicate() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.add_stream(&twitch("1")).unwrap().stream.id;
+        let first = [
+            new_short(&[(100.0, 160.0)], "approved one"),
+            new_short(&[(300.0, 360.0)], "rejected one"),
+            new_short(&[(500.0, 560.0)], "pending, cut the same again"),
+            new_short(&[(700.0, 760.0)], "pending, gone next time"),
+        ];
+        store.sync_shorts(id, &first).unwrap();
+        let ids: Vec<i64> = store.shorts(id).unwrap().iter().map(|s| s.id).collect();
+        store
+            .set_short_status(ids[0], ShortStatus::Approved, None)
+            .unwrap();
+        store
+            .set_short_status(ids[1], ShortStatus::Rejected, Some("needs the screen"))
+            .unwrap();
+
+        let second = [
+            new_short(&[(100.0, 160.0)], "approved one, retitled"),
+            new_short(
+                &[(310.0, 365.0)],
+                "the rejected moment, cut a little differently",
+            ),
+            new_short(&[(500.0, 560.0)], "pending, new title"),
+            new_short(&[(900.0, 950.0)], "brand new"),
+        ];
+        let sync = store.sync_shorts(id, &second).unwrap();
+        assert_eq!(
+            sync,
+            ShortsSync {
+                added: 1,
+                updated: 1,
+                decided: 2,
+                removed: 1
+            }
+        );
+        let again = store.sync_shorts(id, &second).unwrap();
+        assert_eq!((again.added, again.updated, again.removed), (0, 2, 0));
+
+        let shorts = store.shorts(id).unwrap();
+        let summary: Vec<(i64, &str, ShortStatus)> = shorts
+            .iter()
+            .map(|s| (s.position, s.title.as_deref().unwrap(), s.status))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (1, "approved one", ShortStatus::Approved),
+                (2, "rejected one", ShortStatus::Rejected),
+                (3, "pending, new title", ShortStatus::Pending),
+                (5, "brand new", ShortStatus::Pending),
+            ]
+        );
+        assert_eq!(shorts[0].id, ids[0]);
+        assert_eq!(shorts[2].id, ids[2]);
+        assert_eq!(shorts[1].reject_reason.as_deref(), Some("needs the screen"));
     }
 }
