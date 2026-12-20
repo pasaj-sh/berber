@@ -1,0 +1,230 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use directories::UserDirs;
+use serde::{Deserialize, Serialize};
+
+use crate::{Error, Result};
+
+text_enum! {
+    #[derive(Default)]
+    pub enum Language {
+        #[default]
+        Turkish => "tr",
+        English => "en",
+    }
+}
+
+text_enum! {
+    #[derive(Default)]
+    pub enum Profile {
+        #[default]
+        Software => "software",
+        JustChatting => "just_chatting",
+        Gaming => "gaming",
+        Mixed => "mixed",
+    }
+}
+
+text_enum! {
+    #[derive(Default)]
+    pub enum WhisperModel {
+        Fast => "fast",
+        #[default]
+        Balanced => "balanced",
+        Best => "best",
+    }
+}
+
+text_enum! {
+    #[derive(Default)]
+    pub enum Llm {
+        #[default]
+        ClaudeCode => "claude_code",
+        ApiKey => "api_key",
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub language: Language,
+    pub profile: Profile,
+    pub whisper_model: WhisperModel,
+    pub llm: Llm,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<PathBuf>,
+}
+
+impl Settings {
+    pub const KEYS: &[&str] = &["language", "profile", "whisper_model", "llm", "output_dir"];
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(Error::io(path)(err)),
+        };
+        toml::from_str(&text).map_err(|source| Error::ConfigParse {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            crate::paths::create(dir.to_path_buf())?;
+        }
+        fs::write(path, toml::to_string(self)?).map_err(Error::io(path))
+    }
+
+    pub fn resolved_output_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.output_dir {
+            return dir.clone();
+        }
+        let base = UserDirs::new().map(|dirs| {
+            dirs.video_dir()
+                .unwrap_or_else(|| dirs.home_dir())
+                .to_path_buf()
+        });
+        base.unwrap_or_default().join("Berber")
+    }
+
+    pub fn get(&self, key: &str) -> Result<String> {
+        Ok(match key {
+            "language" => self.language.to_string(),
+            "profile" => self.profile.to_string(),
+            "whisper_model" => self.whisper_model.to_string(),
+            "llm" => self.llm.to_string(),
+            "output_dir" => self.resolved_output_dir().display().to_string(),
+            _ => return Err(Error::UnknownSetting(key.to_string())),
+        })
+    }
+
+    /// An empty `output_dir` value resets it to the default.
+    pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        match key {
+            "language" => {
+                self.language = parse_value("language", value, Language::parse, Language::NAMES)?
+            }
+            "profile" => {
+                self.profile = parse_value("profile", value, Profile::parse, Profile::NAMES)?
+            }
+            "whisper_model" => {
+                self.whisper_model = parse_value(
+                    "whisper_model",
+                    value,
+                    WhisperModel::parse,
+                    WhisperModel::NAMES,
+                )?
+            }
+            "llm" => self.llm = parse_value("llm", value, Llm::parse, Llm::NAMES)?,
+            "output_dir" if value.is_empty() => self.output_dir = None,
+            "output_dir" => {
+                self.output_dir = Some(std::path::absolute(value).map_err(Error::io(value))?)
+            }
+            _ => return Err(Error::UnknownSetting(key.to_string())),
+        }
+        Ok(())
+    }
+}
+
+fn parse_value<T>(
+    key: &'static str,
+    value: &str,
+    parse: fn(&str) -> Option<T>,
+    names: &[&str],
+) -> Result<T> {
+    parse(value).ok_or_else(|| Error::InvalidSetting {
+        key,
+        value: value.to_string(),
+        expected: names.join(", "),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::load(&dir.path().join("config.toml")).unwrap();
+        assert_eq!(settings, Settings::default());
+        assert_eq!(settings.language, Language::Turkish);
+        assert_eq!(settings.profile, Profile::Software);
+        assert_eq!(settings.whisper_model, WhisperModel::Balanced);
+        assert_eq!(settings.llm, Llm::ClaudeCode);
+        assert_eq!(settings.output_dir, None);
+        assert!(settings.resolved_output_dir().ends_with("Berber"));
+    }
+
+    #[test]
+    fn roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/config.toml");
+        let mut settings = Settings::default();
+        settings.set("language", "en").unwrap();
+        settings.set("profile", "just_chatting").unwrap();
+        settings.set("whisper_model", "best").unwrap();
+        settings.set("llm", "api_key").unwrap();
+        settings.set("output_dir", "/tmp/shorts").unwrap();
+        settings.save(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("profile = \"just_chatting\""), "{text}");
+
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.get("output_dir").unwrap(), "/tmp/shorts");
+
+        let mut reset = loaded;
+        reset.set("output_dir", "").unwrap();
+        assert_eq!(reset.output_dir, None);
+    }
+
+    #[test]
+    fn partial_file_fills_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "language = \"en\"\n").unwrap();
+        let settings = Settings::load(&path).unwrap();
+        assert_eq!(settings.language, Language::English);
+        assert_eq!(settings.profile, Profile::Software);
+    }
+
+    #[test]
+    fn invalid_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "language = \"de\"\n").unwrap();
+        assert!(matches!(
+            Settings::load(&path),
+            Err(Error::ConfigParse { .. })
+        ));
+    }
+
+    #[test]
+    fn get_and_set_errors() {
+        let mut settings = Settings::default();
+        for key in Settings::KEYS {
+            settings.get(key).unwrap();
+        }
+        assert!(matches!(
+            settings.get("api_key"),
+            Err(Error::UnknownSetting(_))
+        ));
+        assert!(matches!(
+            settings.set("colour", "red"),
+            Err(Error::UnknownSetting(_))
+        ));
+
+        let err = settings.set("profile", "nope").unwrap_err();
+        assert!(matches!(err, Error::InvalidSetting { key: "profile", .. }));
+        assert_eq!(
+            err.to_string(),
+            "invalid value `nope` for profile (expected one of: software, just_chatting, gaming, mixed)"
+        );
+        assert_eq!(settings.profile, Profile::Software);
+    }
+}

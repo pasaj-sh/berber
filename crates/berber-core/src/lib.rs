@@ -1,1 +1,16 @@
 //! Berber's pipeline: VOD in, vertical shorts out. Knows nothing about the UI.
+
+#[macro_use]
+mod text_enum;
+
+mod error;
+pub mod paths;
+pub mod settings;
+pub mod source;
+pub mod store;
+
+pub use error::{Error, Result};
+pub use paths::Paths;
+pub use settings::Settings;
+pub use source::{Source, SourceKind};
+pub use store::Store;
