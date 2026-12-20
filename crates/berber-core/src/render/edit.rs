@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::captions::{self, Cue, Stitch};
-use crate::framing::{Cam, CamKind, CropBox, Framing, Layout};
+use crate::framing::{Activity, Cam, CamKind, CropBox, Framing, Layout};
 use crate::moments::Ranges;
 use crate::settings::{Profile, Settings};
 use crate::store::Short;
@@ -198,33 +198,44 @@ pub fn bubble_seconds(text: &str) -> f64 {
     (2.5 + text.chars().count() as f64 / 20.0).clamp(4.0, 9.0)
 }
 
-/// What a short starts as: the stream's framing, or a camera filling the picture when this
-/// short's own frames show one, the captions from the transcript, and the chat message it
-/// answers.
+/// What was seen in the short's own frames.
+#[derive(Default)]
+pub struct Seen {
+    /// A camera filling the picture, which streams switch to now and then.
+    pub full_cam: Option<Cam>,
+    /// Where things happen on the screen.
+    pub activity: Option<Activity>,
+}
+
+/// The layout a short is made in: a camera filling the picture is all there is to show;
+/// otherwise the one chosen for the short, if the stream allows it, or the stream's own.
+pub fn layout(short: &Short, framing: &Framing, full_cam: bool, profile: Profile) -> Layout {
+    if full_cam || framing.cam.is_some_and(|c| c.kind == CamKind::Full) {
+        return Layout::Face;
+    }
+    short
+        .layout
+        .filter(|layout| framing.layouts(profile).contains(layout))
+        .unwrap_or_else(|| framing.default_layout(profile))
+}
+
+/// What a short starts as: its layout, the part of the screen where most happens, the
+/// captions from the transcript in the settings' style, the chat message it answers, and the
+/// settings' logo and end card.
 pub fn generate(
     short: &Short,
     source: &Path,
     framing: &Framing,
-    full_cam: Option<Cam>,
+    seen: &Seen,
     segments: &[Segment],
     settings: &Settings,
 ) -> Edit {
     let stitch = Stitch::new(&short.ranges);
     let words = captions::glue(stitch.words(segments));
     let video = framing.video;
-    let cam = full_cam.or(framing.cam);
-    let layout = match (full_cam, framing.layout) {
-        (Some(_), _) => Layout::Face,
-        (None, Layout::Face) if framing.cam.is_some_and(|c| c.kind == CamKind::Full) => {
-            Layout::Face
-        }
-        (None, layout) => layout,
-    };
-    let layout = match (layout, settings.profile, cam) {
-        (Layout::FaceScreen, Profile::Gaming, Some(_)) => Layout::Game,
-        (layout, _, _) => layout,
-    };
-    let screen = match layout {
+    let cam = seen.full_cam.or(framing.cam);
+    let layout = layout(short, framing, seen.full_cam.is_some(), settings.profile);
+    let usual = match layout {
         Layout::Game => CropBox::fit(
             0.0,
             0.0,
@@ -236,7 +247,22 @@ pub fn generate(
         .with_aspect(9.0 / 16.0, video.width, video.height),
         _ => framing.screen,
     };
+    let avoid = cam
+        .filter(|cam| cam.kind == CamKind::Overlay)
+        .map(|cam| cam.crop);
+    let screen = match &seen.activity {
+        Some(activity) => activity.place(usual, video, avoid),
+        None => usual,
+    };
     let face = cam.map(|cam| match (layout, cam.kind) {
+        (Layout::Face, CamKind::Overlay) => {
+            let h = f64::from(cam.crop.h);
+            let w = (h * 4.0 / 3.0).min(f64::from(cam.crop.w));
+            let (cx, _) = cam.face.center();
+            let left = f64::from(cam.crop.x);
+            let x = (cx - w / 2.0).clamp(left, left + f64::from(cam.crop.w) - w);
+            CropBox::fit(x, f64::from(cam.crop.y), w, h, video.width, video.height)
+        }
         (Layout::Game, _) => {
             let side = f64::from(cam.crop.w.min(cam.crop.h));
             let (cx, cy) = cam.face.center();
@@ -260,7 +286,7 @@ pub fn generate(
         user: message.user.clone(),
         color: message.color.clone(),
         text: message.text.clone(),
-        style: BubbleStyle::Twitch,
+        style: settings.bubble_style,
         at: 0.0,
         seconds: bubble_seconds(&message.text),
     });
@@ -275,14 +301,24 @@ pub fn generate(
             position,
             size: Size::Medium,
             highlight: Highlight::Color,
-            style: BrandKit::default(),
+            style: BrandKit {
+                font: settings.caption_font,
+                uppercase: settings.caption_uppercase,
+                accent: settings.caption_accent.clone(),
+            },
             language: captions::language(segments, &stitch),
             cues: captions::cues(&words),
         },
         hook: None,
         chat,
-        logo: None,
-        end_card: None,
+        logo: settings.logo.as_ref().map(|path| Logo {
+            path: path.clone(),
+            corner: settings.logo_corner,
+        }),
+        end_card: (!settings.end_card.is_empty()).then(|| EndCard {
+            text: settings.end_card.clone(),
+            seconds: settings.end_card_seconds,
+        }),
         censor: settings.censor,
     }
 }
@@ -360,6 +396,8 @@ pub(crate) mod tests {
             input_tokens: 0,
             output_tokens: 0,
             cost_usd: None,
+            layout: None,
+            layout_why: None,
         }
     }
 
@@ -386,7 +424,7 @@ pub(crate) mod tests {
             &short,
             Path::new("/videos/vod.mp4"),
             &framing(Layout::FaceScreen, Some(overlay())),
-            None,
+            &Seen::default(),
             &segments(),
             &settings,
         );
@@ -423,7 +461,10 @@ pub(crate) mod tests {
             &short,
             Path::new("/videos/vod.mp4"),
             &framing(Layout::FaceScreen, Some(overlay())),
-            Some(full),
+            &Seen {
+                full_cam: Some(full),
+                ..Seen::default()
+            },
             &segments(),
             &settings,
         );
@@ -437,7 +478,7 @@ pub(crate) mod tests {
             &short,
             Path::new("/videos/vod.mp4"),
             &framing(Layout::Screen, None),
-            None,
+            &Seen::default(),
             &segments(),
             &settings,
         );
@@ -457,7 +498,7 @@ pub(crate) mod tests {
             &short(vec![(100.0, 110.0)]),
             Path::new("/videos/vod.mp4"),
             &framing(Layout::FaceScreen, Some(overlay())),
-            None,
+            &Seen::default(),
             &segments(),
             &settings,
         );
@@ -478,7 +519,7 @@ pub(crate) mod tests {
             &short(vec![(100.0, 110.0)]),
             Path::new("/videos/vod.mp4"),
             &framing(Layout::FaceScreen, Some(overlay())),
-            None,
+            &Seen::default(),
             &segments(),
             &Settings::default(),
         );
@@ -516,6 +557,174 @@ pub(crate) mod tests {
         ));
         fs::write(&path, "{\"version\": 1}").unwrap();
         assert!(matches!(Edit::read(&path), Err(Error::EditFile { .. })));
+    }
+
+    #[test]
+    fn the_short_s_own_layout_when_the_stream_allows_it() {
+        let settings = Settings::default();
+        let make = |layout: Option<Layout>, found: &Framing| {
+            let mut short = short(vec![(100.0, 110.0)]);
+            short.layout = layout;
+            generate(
+                &short,
+                Path::new("/videos/vod.mp4"),
+                found,
+                &Seen::default(),
+                &segments(),
+                &settings,
+            )
+        };
+        let with_cam = framing(Layout::FaceScreen, Some(overlay()));
+        let face = make(Some(Layout::Face), &with_cam);
+        assert_eq!((face.layout, face.screen), (Layout::Face, None));
+        assert_eq!(
+            face.face,
+            Some(CropBox {
+                x: 1534,
+                y: 40,
+                w: 294,
+                h: 220
+            }),
+            "4:3 around the face, inside the camera box"
+        );
+        assert_eq!(face.captions.position, Position::Bottom);
+        let screen = make(Some(Layout::Screen), &with_cam);
+        assert_eq!((screen.layout, screen.face), (Layout::Screen, None));
+        assert_eq!(screen.screen, Some(with_cam.screen));
+        assert_eq!(
+            make(Some(Layout::Game), &with_cam).layout,
+            Layout::FaceScreen,
+            "the round camera is for games"
+        );
+        assert_eq!(make(None, &with_cam).layout, Layout::FaceScreen);
+
+        let no_cam = framing(Layout::Screen, None);
+        for layout in [Layout::Face, Layout::FaceScreen] {
+            let edit = make(Some(layout), &no_cam);
+            assert_eq!((edit.layout, edit.face), (Layout::Screen, None), "{layout}");
+        }
+
+        let mut short = short(vec![(100.0, 110.0)]);
+        short.layout = Some(Layout::Screen);
+        let full = Cam {
+            kind: CamKind::Full,
+            ..overlay()
+        };
+        assert_eq!(
+            layout(&short, &with_cam, true, Profile::Software),
+            Layout::Face,
+            "a camera filling this short's frames"
+        );
+        assert_eq!(
+            layout(
+                &short,
+                &framing(Layout::Face, Some(full)),
+                false,
+                Profile::Software
+            ),
+            Layout::Face
+        );
+        assert_eq!(
+            layout(&short, &with_cam, false, Profile::Gaming),
+            Layout::Screen
+        );
+    }
+
+    #[test]
+    fn the_screen_goes_where_things_happen() {
+        use crate::framing::Gray;
+        let (width, height) = (320, 180);
+        let frame = |shade: u8| {
+            let mut data = vec![20u8; width * height];
+            for y in 30..150 {
+                for x in 0..60 {
+                    data[y * width + x] = shade.wrapping_add((x * 7 + y * 3) as u8);
+                }
+            }
+            Gray {
+                width,
+                height,
+                data,
+            }
+        };
+        let activity = Activity::measure(&[vec![frame(10), frame(90), frame(170)]], 1920);
+        let seen = Seen {
+            full_cam: None,
+            activity,
+        };
+        let edit = generate(
+            &short(vec![(100.0, 110.0)]),
+            Path::new("/videos/vod.mp4"),
+            &framing(Layout::FaceScreen, Some(overlay())),
+            &seen,
+            &segments(),
+            &Settings::default(),
+        );
+        let screen = edit.screen.unwrap();
+        assert_eq!((screen.w, screen.h), (1200, 900));
+        assert!(screen.x <= 60 && screen.x + screen.w >= 360, "{screen:?}");
+        assert!(
+            screen.x + screen.w <= overlay().crop.x,
+            "clear of the camera"
+        );
+    }
+
+    #[test]
+    fn new_edits_take_the_brand_kit_from_the_settings() {
+        let settings = Settings {
+            caption_font: Font::Bricolage,
+            caption_uppercase: true,
+            caption_accent: "#00FF7F".into(),
+            logo: Some("/brand/logo.png".into()),
+            logo_corner: Corner::BottomLeft,
+            end_card: "Takip et".into(),
+            end_card_seconds: 3.0,
+            bubble_style: BubbleStyle::Plain,
+            ..Settings::default()
+        };
+        let edit = generate(
+            &short(vec![(100.0, 110.0)]),
+            Path::new("/videos/vod.mp4"),
+            &framing(Layout::FaceScreen, Some(overlay())),
+            &Seen::default(),
+            &segments(),
+            &settings,
+        );
+        assert_eq!(
+            edit.captions.style,
+            BrandKit {
+                font: Font::Bricolage,
+                uppercase: true,
+                accent: "#00FF7F".into()
+            }
+        );
+        assert_eq!(
+            edit.logo,
+            Some(Logo {
+                path: "/brand/logo.png".into(),
+                corner: Corner::BottomLeft
+            })
+        );
+        assert_eq!(
+            edit.end_card,
+            Some(EndCard {
+                text: "Takip et".into(),
+                seconds: 3.0
+            })
+        );
+        assert_eq!(edit.chat.unwrap().style, BubbleStyle::Plain);
+
+        let plain = generate(
+            &short(vec![(100.0, 110.0)]),
+            Path::new("/videos/vod.mp4"),
+            &framing(Layout::FaceScreen, Some(overlay())),
+            &Seen::default(),
+            &segments(),
+            &Settings::default(),
+        );
+        assert_eq!(plain.captions.style, BrandKit::default());
+        assert_eq!((plain.logo, plain.end_card), (None, None));
+        assert_eq!(plain.chat.unwrap().style, BubbleStyle::Twitch);
     }
 
     #[test]

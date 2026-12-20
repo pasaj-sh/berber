@@ -187,6 +187,22 @@ fn frames(
     ctx.run_tool(Tool::Ffmpeg, &mut command)
 }
 
+/// One frame at `at`, `width` wide, as a JPEG.
+pub(crate) fn jpeg_frame(ctx: &StageContext, video: &Path, at: f64, width: u32) -> Result<Vec<u8>> {
+    let ffmpeg = ctx.tool(Tool::Ffmpeg)?;
+    ctx.run_tool(
+        Tool::Ffmpeg,
+        Command::new(ffmpeg)
+            .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-ss"])
+            .arg(format!("{at:.3}"))
+            .arg("-i")
+            .arg(video)
+            .args(["-an", "-sn", "-frames:v", "1", "-vf"])
+            .arg(format!("scale={width}:-2"))
+            .args(["-q:v", "5", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1"]),
+    )
+}
+
 /// One color frame at `at`, analysis size.
 pub(crate) fn color_frame(ctx: &StageContext, video: &Path, at: f64, size: Video) -> Result<Rgb> {
     let (width, height) = analysis_size(size.width, size.height);
@@ -213,8 +229,19 @@ pub(crate) fn color_frame(ctx: &StageContext, video: &Path, at: f64, size: Video
 
 fn gray_burst(ctx: &StageContext, video: &Path, at: f64, size: Video) -> Result<Vec<Gray>> {
     let (width, height) = analysis_size(size.width, size.height);
-    let filter = format!("fps={BURST_FPS},scale={width}:{height}");
-    let data = frames(ctx, video, at, Some(BURST_S), &filter, "gray")?;
+    gray_frames(ctx, video, at, (BURST_S, BURST_FPS), (width, height))
+}
+
+/// Gray frames `width x height` for `seconds` from `at`, `fps` a second.
+pub(crate) fn gray_frames(
+    ctx: &StageContext,
+    video: &Path,
+    at: f64,
+    (seconds, fps): (f64, u32),
+    (width, height): (usize, usize),
+) -> Result<Vec<Gray>> {
+    let filter = format!("fps={fps},scale={width}:{height}");
+    let data = frames(ctx, video, at, Some(seconds), &filter, "gray")?;
     Ok(data
         .chunks_exact(width * height)
         .map(|frame| Gray {

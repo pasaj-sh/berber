@@ -24,6 +24,9 @@ punchline or the reaction to it. Do not stop before the payoff.
     follow: "does the short end where the moment ends? A story ends after its payoff and the \
              streamer's reaction to it; banter ends when the streamer moves on. They often add \
              one more line, a twist or a callback that belongs in the short.",
+    layout_guide: "In a just-chatting stream the streamer is the show: show the camera alone \
+                   unless the screen shows something the talk is about, such as a video, a \
+                   post or a picture they react to.",
     kinds: &[
         Kind::Story,
         Kind::Funny,

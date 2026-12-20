@@ -200,7 +200,7 @@ mod tests {
     use crate::render::captions::{Cue, CueWord};
     use crate::render::compose::compose;
     use crate::render::edit::tests::{framing, overlay, segments, short};
-    use crate::render::edit::{EndCard, Hook, Position, generate};
+    use crate::render::edit::{EndCard, Hook, Position, Seen, generate};
     use crate::settings::Settings;
 
     fn edit() -> Edit {
@@ -208,7 +208,7 @@ mod tests {
             &short(vec![(100.0, 110.0)]),
             std::path::Path::new("/videos/vod.mp4"),
             &framing(Layout::FaceScreen, Some(overlay())),
-            None,
+            &Seen::default(),
             &segments(),
             &Settings::default(),
         );

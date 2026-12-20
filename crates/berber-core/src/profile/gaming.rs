@@ -29,6 +29,9 @@ Most gaming moments are short; 20 to 60 seconds is usually right.
     follow: "does the short end where the moment ends: the play has resolved and the \
              streamer's reaction to it has landed? Sometimes the reaction keeps going, or the \
              streamer explains what just happened.",
+    layout_guide: "In a gaming stream, show the game with the round camera while there is \
+                   gameplay; show the camera alone when the streamer talks away from the game \
+                   or the game shows a menu or a loading screen.",
     kinds: &[
         Kind::Play,
         Kind::Fail,

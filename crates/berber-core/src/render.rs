@@ -149,6 +149,7 @@ pub fn write_overlays(
 mod tests {
     use super::*;
     use crate::framing::Layout;
+    use crate::render::edit::Seen;
     use crate::render::edit::tests::{framing, overlay, segments, short};
     use crate::settings::Settings;
 
@@ -161,7 +162,7 @@ mod tests {
             &short(vec![(1.0, 2.0)]),
             &source,
             &framing(Layout::FaceScreen, Some(overlay())),
-            None,
+            &Seen::default(),
             &segments(),
             &Settings::default(),
         );
@@ -226,7 +227,7 @@ mod tests {
             &short(vec![(1.0, 2.0)]),
             Path::new("/videos/vod.mp4"),
             &framing(Layout::FaceScreen, Some(overlay())),
-            None,
+            &Seen::default(),
             &segments(),
             &Settings::default(),
         );

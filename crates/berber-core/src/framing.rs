@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::settings::Profile;
 use crate::{Result, transcript};
 
+pub mod activity;
 pub mod boxes;
 pub mod faces;
 
+pub use activity::Activity;
 pub use boxes::{Gray, Motion};
 pub use faces::{Face, Faces};
 
@@ -100,6 +102,7 @@ impl CropBox {
 
 text_enum! {
     /// How a short is put together on the vertical frame.
+    #[derive(schemars::JsonSchema)]
     pub enum Layout {
         /// The camera on top, the screen below.
         FaceScreen => "face_screen",
@@ -156,6 +159,30 @@ pub struct Framing {
 }
 
 impl Framing {
+    /// The layouts this stream can be cut in: a camera filling the picture is all there is,
+    /// and without a camera there is only the screen. The round camera is for games.
+    pub fn layouts(&self, profile: Profile) -> Vec<Layout> {
+        match self.cam {
+            None => vec![Layout::Screen],
+            Some(cam) if cam.kind == CamKind::Full => vec![Layout::Face],
+            Some(_) => {
+                let mut layouts = vec![Layout::FaceScreen, Layout::Face, Layout::Screen];
+                if profile == Profile::Gaming {
+                    layouts.push(Layout::Game);
+                }
+                layouts
+            }
+        }
+    }
+
+    /// What a short of this stream is when nothing was chosen for it.
+    pub fn default_layout(&self, profile: Profile) -> Layout {
+        match (self.layout, profile, self.cam) {
+            (Layout::FaceScreen, Profile::Gaming, Some(_)) => Layout::Game,
+            (layout, _, _) => layout,
+        }
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
         transcript::read_json(path)
     }
@@ -616,6 +643,64 @@ mod tests {
             1,
         );
         assert_eq!(half.data.len(), 3);
+    }
+
+    #[test]
+    fn layouts_follow_what_was_found() {
+        let overlay = Cam {
+            kind: CamKind::Overlay,
+            crop: CropBox {
+                x: 1500,
+                y: 40,
+                w: 390,
+                h: 220,
+            },
+            face: CropBox {
+                x: 1650,
+                y: 90,
+                w: 60,
+                h: 70,
+            },
+        };
+        let framing = |layout, cam: Option<Cam>| Framing {
+            version: VERSION,
+            video: HD,
+            layout,
+            screen: screen_box(HD, cam.as_ref()),
+            cam,
+            confidence: 1.0,
+            samples: 12,
+            faces_seen: 12,
+        };
+        let found = framing(Layout::FaceScreen, Some(overlay));
+        assert_eq!(
+            found.layouts(Profile::Software),
+            [Layout::FaceScreen, Layout::Face, Layout::Screen]
+        );
+        assert_eq!(
+            found.layouts(Profile::Gaming),
+            [
+                Layout::FaceScreen,
+                Layout::Face,
+                Layout::Screen,
+                Layout::Game
+            ]
+        );
+        assert_eq!(found.default_layout(Profile::Software), Layout::FaceScreen);
+        assert_eq!(found.default_layout(Profile::Gaming), Layout::Game);
+
+        let none = framing(Layout::Screen, None);
+        assert_eq!(none.layouts(Profile::Gaming), [Layout::Screen]);
+        assert_eq!(none.default_layout(Profile::Gaming), Layout::Screen);
+
+        let full = framing(
+            Layout::Face,
+            Some(Cam {
+                kind: CamKind::Full,
+                ..overlay
+            }),
+        );
+        assert_eq!(full.layouts(Profile::Software), [Layout::Face]);
     }
 
     #[test]

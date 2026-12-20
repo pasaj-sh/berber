@@ -24,6 +24,8 @@ same topic, the comeback belongs in the short too (as a second range).",
     follow: "does the short end where the moment ends? A take ends when the streamer has moved \
              on for good, a story after its payoff, a play after the reaction to it. They often \
              keep going with an example, the conclusion, or a comeback to the same topic.",
+    layout_guide: "Decide from what the frames show: show the screen when what is on it goes \
+                   with what is said, the camera alone when it does not.",
     kinds: &[
         Kind::Opinion,
         Kind::Story,

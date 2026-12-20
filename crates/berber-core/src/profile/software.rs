@@ -24,6 +24,10 @@ to a different topic for good. A complete topic is worth more than a short one."
     follow: "does the short end where the streamer's take on this topic ends? They often keep \
              going: a further example, the conclusion, or they answer a chat message about \
              something else and then come back to the same topic.",
+    layout_guide: "In a software stream the screen usually matters: when the frames show code, \
+                   a terminal, docs or a page the talk is about, show the screen with the \
+                   camera. Show the camera alone when the talk is general and the screen \
+                   shows nothing that goes with it.",
     kinds: &[
         Kind::Opinion,
         Kind::Story,

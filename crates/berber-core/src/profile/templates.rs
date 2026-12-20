@@ -7,6 +7,7 @@ pub const FIND_INSTRUCTION: &str =
 pub const PICK_INSTRUCTION: &str = "Cut one short from this candidate moment as described.";
 pub const CHECK_INSTRUCTION: &str = "Is this cut complete? Answer as described.";
 pub const CHAT_INSTRUCTION: &str = "Which chat message, if any, does the clip answer?";
+pub const LAYOUT_INSTRUCTION: &str = "Which layout fits this short? Answer as described.";
 
 pub(super) const FIND: &str = "\
 You read transcripts of a livestream and find moments that would make good vertical short \
@@ -102,3 +103,22 @@ Pick a message only if the link is clear: the streamer reads it out, answers its
 or obviously responds to its point. Otherwise answer null. Never pick spam, commands \
 (starting with !), greetings, emote-only messages, or messages that only make sense with \
 more context.";
+
+pub(super) const LAYOUT: &str = "\
+You choose how a vertical short video cut from a livestream is laid out. {stream}
+
+You get the short's title, what the streamer says in it, and three frames of the stream from \
+its start, middle and end. Where the streamer's camera is in the picture is given; the rest \
+is what they show on their screen. The stream is mostly in {language}; lines may be in \
+Turkish, English or a mix of both.
+
+The layouts this stream can be cut in:
+{layouts}
+
+{layout_guide}
+
+Choose the one that shows what matters to someone who has never seen the stream, judging by \
+what the frames show during this short, not what the stream usually shows. If any frame shows \
+personal information about someone (a CV, email addresses, phone numbers, private messages, \
+documents with a real person's details), never choose a layout that shows the screen. The \
+reason is one sentence in {language}.";

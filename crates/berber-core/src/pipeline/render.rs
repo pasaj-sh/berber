@@ -4,16 +4,24 @@ use std::process::Command;
 use std::time::Instant;
 
 use super::audio::parse_out_time;
-use super::framing::{Probe, color_frame, load_faces, probe};
+use super::framing::{Probe, color_frame, gray_frames, load_faces, probe};
 use super::{REPORT_EVERY, Stage, StageContext};
-use crate::framing::{self, Faces, Framing, Video};
+use crate::framing::{self, Activity, Faces, Framing, Layout, Video};
 use crate::platform::require_file;
 use crate::render::captions::Stitch;
+use crate::render::edit::Seen;
 use crate::render::encoder::{self, Encoder};
 use crate::render::{self, Edit, Rendered, compose, edit, fonts, graph};
 use crate::store::{Short, ShortStatus};
 use crate::transcript::{self, Segment};
 use crate::{Error, Result, Tool};
+
+/// Where on the short the screen is looked at for activity...
+const ACTIVITY_AT: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
+/// ...each time this long, at this rate...
+const ACTIVITY_BURST: (f64, u32) = (1.0, 4);
+/// ...this wide.
+const ACTIVITY_WIDTH: usize = 320;
 
 /// Makes each short's video from its edit, writing the edit first when there is none.
 /// Shorts whose edit, video and renderer are unchanged since their last render are skipped.
@@ -25,6 +33,8 @@ pub struct Render {
     pub force: bool,
     /// Write missing edits, render nothing.
     pub edits_only: bool,
+    /// Write the edits again from the short and the settings, keeping only their ranges.
+    pub reset: bool,
 }
 
 /// What a render run keeps between shorts.
@@ -62,8 +72,14 @@ impl Stage for Render {
         for (k, short) in shorts.iter().enumerate() {
             ctx.check_cancelled()?;
             let edit_path = ctx.paths().edit_path(id, short.position);
-            if !edit_path.is_file() {
-                let edit = generate(ctx, &mut kit, short, &framing)?;
+            if self.reset || !edit_path.is_file() {
+                let mut short = short.clone();
+                if let Ok(old) = Edit::read(&edit_path)
+                    && !old.ranges.is_empty()
+                {
+                    short.ranges = old.ranges;
+                }
+                let edit = generate(ctx, &mut kit, &short, &framing)?;
                 edit.write(&edit_path)?;
             }
             if self.edits_only {
@@ -110,15 +126,42 @@ fn generate(ctx: &StageContext, kit: &mut Kit, short: &Short, found: &Framing) -
         Some(_) => full_cam(ctx, kit, short, &source, found.video)?,
         None => None,
     };
+    let layout = edit::layout(short, found, full_cam.is_some(), ctx.settings().profile);
+    let activity = match layout {
+        Layout::Face => None,
+        _ => activity(ctx, short, &source, found.video)?,
+    };
     let segments = segments(ctx, kit).to_vec();
     Ok(edit::generate(
         short,
         &source,
         found,
-        full_cam,
+        &Seen { full_cam, activity },
         &segments,
         ctx.settings(),
     ))
+}
+
+/// What happens on the screen across the short, from a few bursts of small gray frames.
+fn activity(
+    ctx: &StageContext,
+    short: &Short,
+    source: &Path,
+    video: Video,
+) -> Result<Option<Activity>> {
+    let stitch = Stitch::new(&short.ranges);
+    let height = framing::analysis_size(video.width, video.height).1 * ACTIVITY_WIDTH
+        / framing::ANALYSIS_WIDTH;
+    let size = (ACTIVITY_WIDTH, (height & !1).max(2));
+    let mut bursts = Vec::new();
+    for share in ACTIVITY_AT {
+        ctx.check_cancelled()?;
+        let Some(at) = stitch.to_source(stitch.duration() * share) else {
+            continue;
+        };
+        bursts.push(gray_frames(ctx, source, at, ACTIVITY_BURST, size)?);
+    }
+    Ok(Activity::measure(&bursts, video.width))
 }
 
 /// Whether this short's own moments show the camera filling the picture, which streams
@@ -242,7 +285,33 @@ mod tests {
         })
     }
 
-    /// Renders a 6 s made-up stream: a test pattern with a moving "camera" box and a tone.
+    /// A 120 px square logo in magenta.
+    fn logo_png() -> Vec<u8> {
+        let mut pixmap = tiny_skia::Pixmap::new(120, 120).unwrap();
+        pixmap.fill(tiny_skia::Color::from_rgba8(255, 0, 255, 255));
+        pixmap.encode_png().unwrap()
+    }
+
+    /// The color at `(x, y)` of the frame at `at` seconds of `video`.
+    fn pixel(video: &Path, at: f64, (x, y): (u32, u32)) -> [u8; 3] {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-ss", &format!("{at}"), "-i"])
+            .arg(video)
+            .args(["-frames:v", "1", "-vf"])
+            .arg(format!("crop=2:2:{x}:{y}"))
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+            .output()
+            .unwrap();
+        assert!(
+            out.stdout.len() >= 3,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        [out.stdout[0], out.stdout[1], out.stdout[2]]
+    }
+
+    /// Renders a 6 s made-up stream: a test pattern with a moving "camera" box and a tone, with
+    /// a logo and an end card.
     #[test]
     #[ignore = "runs ffmpeg for a few seconds"]
     fn renders_a_short_end_to_end() {
@@ -370,6 +439,15 @@ mod tests {
         }
         .write(&paths.framing_path(id))
         .unwrap();
+        let logo = home.path().join("logo.png");
+        fs::write(&logo, logo_png()).unwrap();
+        let settings = Settings {
+            logo: Some(logo),
+            logo_corner: edit::Corner::TopRight,
+            end_card: "Takip et".into(),
+            end_card_seconds: 1.5,
+            ..Settings::default()
+        };
         // No face model in this test: the per-short camera check is skipped by giving the
         // edit up front.
         let short = store.shorts(id).unwrap().remove(0);
@@ -377,13 +455,12 @@ mod tests {
             &short,
             &video,
             &Framing::read(&paths.framing_path(id)).unwrap(),
-            None,
+            &Seen::default(),
             &segments,
-            &Settings::default(),
+            &settings,
         );
         edit.write(&paths.edit_path(id, short.position)).unwrap();
 
-        let settings = Settings::default();
         let env = Env {
             store: &store,
             paths: &paths,
@@ -418,9 +495,26 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        assert!((duration - 6.0).abs() < 0.2, "{duration}");
+        assert!(
+            (duration - 7.5).abs() < 0.2,
+            "the end card adds 1.5 s: {duration}"
+        );
         let rendered = Rendered::read(&paths.rendered_path(id, short.position)).unwrap();
         assert!(rendered.size > 10_000);
+
+        let logo_at = (1080 - 40 - 60, 40 + 60);
+        let [r, g, b] = pixel(&out, 1.0, logo_at);
+        assert!(r > 200 && g < 60 && b > 200, "the logo: {r} {g} {b}");
+        let [r, g, b] = pixel(&out, 7.0, logo_at);
+        assert!(
+            r > 200 && g < 60 && b > 200,
+            "over the end card too: {r} {g} {b}"
+        );
+        let [r, g, b] = pixel(&out, 7.0, (60, 1700));
+        assert!(
+            r < 40 && g < 40 && b < 40,
+            "the end card is dark: {r} {g} {b}"
+        );
 
         let before = fs::metadata(&out).unwrap().modified().unwrap();
         pipeline
@@ -430,6 +524,122 @@ mod tests {
             fs::metadata(&out).unwrap().modified().unwrap(),
             before,
             "nothing changed, nothing rendered"
+        );
+    }
+
+    #[test]
+    fn a_reset_writes_the_edit_again_keeping_its_ranges() {
+        if !ffmpeg_works() {
+            eprintln!("skipped: ffmpeg or ffprobe is not on PATH");
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::portable(home.path());
+        let store = Store::open_in_memory().unwrap();
+        let tools = Tools::with(
+            home.path().join("tools"),
+            std::env::var_os("PATH"),
+            Platform::current(),
+        );
+        let video = home.path().join("stream.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .args(["testsrc=size=320x180:rate=10:duration=8", "-y"])
+            .arg(&video)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let id = store
+            .add_stream(&Source::File(video.clone()))
+            .unwrap()
+            .stream
+            .id;
+        store
+            .sync_shorts(
+                id,
+                &[NewShort {
+                    ranges: vec![(1.0, 6.0)],
+                    score: 8.0,
+                    title: "Deneme".into(),
+                    description: String::new(),
+                    why: String::new(),
+                    chat_message: None,
+                    model: String::new(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cost_usd: None,
+                }],
+            )
+            .unwrap();
+        paths.stream_dir(id).unwrap();
+        let size = Video {
+            width: 320,
+            height: 180,
+            fps: 10.0,
+        };
+        Framing {
+            version: framing::VERSION,
+            video: size,
+            layout: framing::Layout::Screen,
+            cam: None,
+            screen: framing::screen_box(size, None),
+            confidence: 1.0,
+            samples: 12,
+            faces_seen: 0,
+        }
+        .write(&paths.framing_path(id))
+        .unwrap();
+
+        let run = |settings: &Settings, reset: bool| {
+            let env = Env {
+                store: &store,
+                paths: &paths,
+                tools: &tools,
+                settings,
+            };
+            let stage = Render {
+                positions: vec![1],
+                edits_only: true,
+                reset,
+                ..Render::default()
+            };
+            Pipeline::new(vec![Box::new(stage)])
+                .run_stages(env, id, &Cancel::default(), &mut |_| {})
+                .unwrap();
+        };
+        let path = paths.edit_path(id, 1);
+        run(&Settings::default(), false);
+        let mut edit = Edit::read(&path).unwrap();
+        assert_eq!(edit.ranges, [(1.0, 6.0)]);
+        assert_eq!(edit.screen.map(|s| (s.w, s.h)), Some((200, 150)));
+        edit.ranges = vec![(1.5, 3.0), (4.0, 5.5)];
+        edit.hook = Some(edit::Hook {
+            text: "bir kanca".into(),
+            seconds: 2.0,
+        });
+        edit.write(&path).unwrap();
+
+        let settings = Settings {
+            caption_accent: "#00FF7F".into(),
+            end_card: "Takip et".into(),
+            ..Settings::default()
+        };
+        run(&settings, false);
+        assert_eq!(Edit::read(&path).unwrap(), edit, "an edit is the user's");
+
+        run(&settings, true);
+        let again = Edit::read(&path).unwrap();
+        assert_eq!(again.ranges, [(1.5, 3.0), (4.0, 5.5)], "the ranges stay");
+        assert_eq!(again.hook, None);
+        assert_eq!(again.captions.style.accent, "#00FF7F");
+        assert_eq!(again.end_card.map(|c| c.text), Some("Takip et".into()));
+
+        fs::write(&path, "not json").unwrap();
+        run(&settings, true);
+        assert_eq!(
+            Edit::read(&path).unwrap().ranges,
+            [(1.0, 6.0)],
+            "from the short"
         );
     }
 }

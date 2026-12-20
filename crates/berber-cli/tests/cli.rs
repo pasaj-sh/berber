@@ -186,6 +186,7 @@ fn run_and_status_without_tools() {
             "moments",
             "shorts",
             "framing",
+            "layout",
             "render"
         ],
         "{status}"
@@ -621,4 +622,71 @@ fn shorts_list_and_detail() {
 
     let err = stderr_of_failure(home, &["render", "1", "9"]);
     assert!(err.contains("#1 has no short 9"), "{err}");
+}
+
+#[test]
+fn a_reader_that_leaves_early_is_no_error() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    stdout(home, &["add", "https://www.twitch.tv/videos/1234567890"]);
+    let dir = home.join("data/streams/1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lines: String = (0..50_000)
+        .map(|i| format!("{{\"offset_s\":{i},\"user\":\"viewer_{i}\",\"text\":\"mesaj {i}\"}}\n"))
+        .collect();
+    std::fs::write(dir.join("chat.jsonl"), lines).unwrap();
+
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin!("berber"))
+        .env("BERBER_HOME", home)
+        .args(["chat", "1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    reader.read_line(&mut first).unwrap();
+    assert_eq!(first, "0:00:00  viewer_0: mesaj 0\n");
+    drop(reader);
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{:?}: {stderr}", output.status);
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
+fn rerun_resets_stages_and_what_they_kept() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    stdout(home, &["add", "https://www.twitch.tv/videos/1234567890"]);
+    let err = stderr_of_failure(home, &["rerun", "1", "polish"]);
+    assert!(err.contains("unknown stage `polish`"), "{err}");
+    let err = stderr_of_failure(home, &["rerun", "9", "moments"]);
+    assert!(err.contains("no stream #9"), "{err}");
+
+    let dir = home.join("data/streams/1");
+    std::fs::create_dir_all(dir.join("moments.parts")).unwrap();
+    std::fs::write(dir.join("moments.parts/0000.json"), "{}").unwrap();
+    std::fs::write(dir.join("moments.json"), "{}").unwrap();
+    std::fs::write(dir.join("source.mp4"), "video").unwrap();
+    std::fs::write(dir.join("framing.json"), "{}").unwrap();
+
+    assert_eq!(
+        stdout(home, &["rerun", "1", "moments"]),
+        "#1 will redo moments\nrun it with `berber run 1`\n"
+    );
+    assert!(!dir.join("moments.parts").exists());
+    assert!(!dir.join("moments.json").exists());
+    assert!(dir.join("framing.json").exists());
+
+    let out = stdout(home, &["rerun", "1", "framing", "--from"]);
+    assert!(
+        out.starts_with("#1 will redo framing, layout, render\n"),
+        "{out}"
+    );
+    assert!(!dir.join("framing.json").exists());
+    assert!(dir.join("source.mp4").exists());
 }

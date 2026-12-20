@@ -323,6 +323,12 @@ impl Stage for Shorts {
             });
         }
         let sync = ctx.store().sync_shorts(id, &shorts)?;
+        for position in &sync.removed {
+            let dir = paths.short_dir(id, *position);
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).map_err(Error::io(&dir))?;
+            }
+        }
         ask::record_usage(&paths.usage_path(id), self.name(), spend)?;
         let summary = format!(
             "{} shorts from {} candidates ({} new, {} updated, {} removed, {} kept as decided); {}",
@@ -330,7 +336,7 @@ impl Stage for Shorts {
             candidates.len(),
             sync.added,
             sync.updated,
-            sync.removed,
+            sync.removed.len(),
             sync.decided,
             spend.summary()
         );
@@ -894,6 +900,55 @@ mod tests {
         assert_eq!(
             (again[0].id, again[0].status),
             (short.id, ShortStatus::Approved)
+        );
+    }
+
+    #[test]
+    fn shorts_no_longer_made_lose_their_folders() {
+        let setup = Setup::new();
+        let old = |start: f64, title: &str| NewShort {
+            ranges: vec![(start, start + 30.0)],
+            score: 8.0,
+            title: title.into(),
+            description: String::new(),
+            why: String::new(),
+            chat_message: None,
+            model: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: None,
+        };
+        setup
+            .store
+            .sync_shorts(setup.id, &[old(200.0, "pending"), old(250.0, "approved")])
+            .unwrap();
+        let approved = setup.store.shorts(setup.id).unwrap()[1].id;
+        setup
+            .store
+            .set_short_status(approved, ShortStatus::Approved, None)
+            .unwrap();
+        for position in [1, 2] {
+            let edit = setup.paths.edit_path(setup.id, position);
+            std::fs::create_dir_all(edit.parent().unwrap()).unwrap();
+            std::fs::write(&edit, "{}").unwrap();
+        }
+
+        assert_eq!(setup.run(), Outcome::Done);
+        let positions: Vec<i64> = setup
+            .store
+            .shorts(setup.id)
+            .unwrap()
+            .iter()
+            .map(|s| s.position)
+            .collect();
+        assert_eq!(positions, [2, 3]);
+        assert!(
+            !setup.paths.short_dir(setup.id, 1).exists(),
+            "pending, gone"
+        );
+        assert!(
+            setup.paths.edit_path(setup.id, 2).is_file(),
+            "decided, kept"
         );
     }
 

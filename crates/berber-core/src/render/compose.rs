@@ -248,8 +248,8 @@ fn face_screen(face: CropBox, screen: CropBox) -> Composition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::edit::generate;
     use crate::render::edit::tests::{framing, overlay, segments, short};
+    use crate::render::edit::{Seen, generate};
     use crate::settings::Settings;
 
     fn edit(layout: Layout) -> Edit {
@@ -257,7 +257,7 @@ mod tests {
             &short(vec![(100.0, 110.0)]),
             std::path::Path::new("/videos/vod.mp4"),
             &framing(Layout::FaceScreen, Some(overlay())),
-            None,
+            &Seen::default(),
             &segments(),
             &Settings::default(),
         );

@@ -5,6 +5,7 @@
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use crate::framing::Layout;
 use crate::settings::Profile;
 
 mod gaming;
@@ -13,7 +14,9 @@ mod mixed;
 mod software;
 mod templates;
 
-pub use templates::{CHAT_INSTRUCTION, CHECK_INSTRUCTION, FIND_INSTRUCTION, PICK_INSTRUCTION};
+pub use templates::{
+    CHAT_INSTRUCTION, CHECK_INSTRUCTION, FIND_INSTRUCTION, LAYOUT_INSTRUCTION, PICK_INSTRUCTION,
+};
 
 text_enum! {
     /// What kind of moment a candidate is.
@@ -58,6 +61,8 @@ pub struct Spec {
     pub cut: &'static str,
     /// The question the completeness check asks about a cut.
     pub follow: &'static str,
+    /// When to show the screen and when the camera alone.
+    pub layout_guide: &'static str,
     pub kinds: &'static [Kind],
     /// How long the segments the find pass reports should be, in seconds.
     pub segment_s: (f64, f64),
@@ -122,6 +127,17 @@ impl Spec {
         self.render(templates::CHAT, language)
     }
 
+    /// The system prompt that picks one of `layouts` for a short.
+    pub fn layout_system(&self, language: &str, layouts: &[Layout]) -> String {
+        let lines: Vec<String> = layouts
+            .iter()
+            .map(|layout| format!("- {layout}: {}", describe(*layout)))
+            .collect();
+        self.render(templates::LAYOUT, language)
+            .replace("{layouts}", &lines.join("\n"))
+            .replace("{layout_guide}", self.layout_guide)
+    }
+
     fn render(&self, template: &str, language: &str) -> String {
         let seconds = |value: f64| format!("{value:.0}");
         let minutes = |value: f64| {
@@ -146,6 +162,26 @@ impl Spec {
     }
 }
 
+fn describe(layout: Layout) -> &'static str {
+    match layout {
+        Layout::FaceScreen => {
+            "the camera on top, the screen below. For when the screen shows something the \
+             streamer is working on or talking about, even if the talk itself is general."
+        }
+        Layout::Face => {
+            "the camera alone. For when the screen shows nothing worth seeing during this \
+             short: an idle desktop, a waiting screen, or something unrelated to the talk."
+        }
+        Layout::Screen => {
+            "the screen alone. For when what happens on the screen carries the short and the \
+             camera adds nothing, for example because it is empty or the streamer looks away."
+        }
+        Layout::Game => {
+            "the game filling the frame, the camera small and round in a corner. For gameplay."
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +200,7 @@ mod tests {
                 spec.pick_system("tr"),
                 spec.check_system("tr"),
                 spec.chat_system("tr"),
+                spec.layout_system("tr", &[Layout::FaceScreen, Layout::Face]),
             ] {
                 assert!(
                     !prompt.contains('{'),
@@ -185,6 +222,28 @@ mod tests {
             );
             assert!(pick.contains("in natural Turkish"), "{pick}");
         }
+    }
+
+    #[test]
+    fn the_layout_prompt_offers_only_what_the_stream_allows() {
+        let spec = Profile::Software.spec();
+        let prompt = spec.layout_system("en", &[Layout::FaceScreen, Layout::Face]);
+        assert!(
+            prompt.contains("\n- face_screen: the camera on top"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("\n- face: the camera alone"), "{prompt}");
+        assert!(!prompt.contains("- screen:"), "{prompt}");
+        assert!(!prompt.contains("- game:"), "{prompt}");
+        assert!(prompt.contains(spec.layout_guide), "{prompt}");
+        assert!(prompt.contains("one sentence in English"), "{prompt}");
+        let gaming = Profile::Gaming
+            .spec()
+            .layout_system("tr", &[Layout::Game, Layout::Face]);
+        assert!(
+            gaming.contains("- game: the game filling the frame"),
+            "{gaming}"
+        );
     }
 
     #[test]

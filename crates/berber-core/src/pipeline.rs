@@ -16,9 +16,11 @@ pub mod ask;
 mod audio;
 mod chat;
 mod framing;
+mod layout;
 mod metadata;
 mod moments;
 mod render;
+mod rerun;
 mod shorts;
 mod signals;
 mod transcript;
@@ -30,6 +32,7 @@ pub(crate) use audio::AUDIO_BYTES_PER_SECOND;
 pub use audio::Audio;
 pub use chat::Chat;
 pub use framing::Framing;
+pub use layout::Layouts;
 pub use metadata::Metadata;
 pub use moments::Moments;
 pub use render::Render;
@@ -146,6 +149,7 @@ impl Pipeline {
             Box::new(Moments::default()),
             Box::new(Shorts::default()),
             Box::new(Framing),
+            Box::new(Layouts::default()),
             Box::new(Render::default()),
         ])
     }
@@ -976,6 +980,7 @@ mod tests {
                 "moments",
                 "shorts",
                 "framing",
+                "layout",
                 "render"
             ]
         );

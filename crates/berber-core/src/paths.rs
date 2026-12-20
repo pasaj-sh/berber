@@ -16,6 +16,7 @@ const SIGNALS_FILE: &str = "signals.json";
 const MOMENTS_FILE: &str = "moments.json";
 const MOMENTS_PARTS_DIR: &str = "moments.parts";
 const SHORTS_PARTS_DIR: &str = "shorts.parts";
+const LAYOUT_PARTS_DIR: &str = "layout.parts";
 const USAGE_FILE: &str = "usage.json";
 const FRAMING_FILE: &str = "framing.json";
 const SHORTS_DIR: &str = "shorts";
@@ -126,6 +127,11 @@ impl Paths {
     /// The cut made from each candidate, kept to resume and re-run for free.
     pub fn shorts_parts_dir(&self, stream_id: i64) -> PathBuf {
         self.stream_dir_path(stream_id).join(SHORTS_PARTS_DIR)
+    }
+
+    /// The layout chosen for each short, kept so a re-run asks only about new cuts.
+    pub fn layout_parts_dir(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(LAYOUT_PARTS_DIR)
     }
 
     /// Tokens and time spent asking Claude, per stage.
@@ -242,6 +248,7 @@ mod tests {
         assert_eq!(paths.moments_path(1), dir.join("moments.json"));
         assert_eq!(paths.moments_parts_dir(1), dir.join("moments.parts"));
         assert_eq!(paths.shorts_parts_dir(1), dir.join("shorts.parts"));
+        assert_eq!(paths.layout_parts_dir(1), dir.join("layout.parts"));
         assert_eq!(paths.usage_path(1), dir.join("usage.json"));
         assert_eq!(paths.framing_path(1), dir.join("framing.json"));
         assert_eq!(paths.edit_path(1, 12), dir.join("shorts/12/edit.json"));

@@ -21,6 +21,31 @@ use berber_core::{
 };
 use clap::{Parser, Subcommand};
 
+/// `println!` that ends berber quietly once whoever reads its output has gone, the way `head`
+/// leaves after enough lines.
+macro_rules! outln {
+    () => {
+        print_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        print_line(format_args!($($arg)*))
+    };
+}
+
+fn print_line(args: std::fmt::Arguments) {
+    if let Err(err) = write_line(&mut std::io::stdout().lock(), args) {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        panic!("failed printing to stdout: {err}");
+    }
+}
+
+fn write_line(out: &mut impl std::io::Write, args: std::fmt::Arguments) -> std::io::Result<()> {
+    out.write_fmt(args)?;
+    out.write_all(b"\n")
+}
+
 #[derive(Parser)]
 #[command(
     name = "berber",
@@ -79,6 +104,9 @@ enum Command {
         /// The short's number in the list
         #[arg(value_name = "N")]
         number: i64,
+        /// Write it again from the short and the current settings, keeping only its ranges
+        #[arg(long)]
+        reset: bool,
     },
     /// Copy rendered shorts out with readable names, each with a .txt to post with it
     Export {
@@ -99,6 +127,15 @@ enum Command {
         /// Print only the first N lines
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
+    },
+    /// Set a stage up to be done again by the next `berber run`, throwing away what it kept;
+    /// decisions on shorts and their edits stay
+    Rerun {
+        id: i64,
+        stage: String,
+        /// Every later stage too
+        #[arg(long)]
+        from: bool,
     },
     /// Remove a stream and everything made from it
     Remove { id: i64 },
@@ -195,23 +232,30 @@ fn run(cli: Cli) -> Result<()> {
             None => list_shorts(&paths, id),
         },
         Command::Render { id, numbers, force } => render(&paths, id, numbers, force),
-        Command::Edit { id, number } => edit(&paths, id, number),
+        Command::Edit { id, number, reset } => edit(&paths, id, number, reset),
         Command::Export { id, numbers, to } => export(&paths, id, &numbers, to),
         Command::Transcript { id, from, limit } => print_transcript(&paths, id, from, limit),
+        Command::Rerun { id, stage, from } => {
+            let store = open_store(&paths)?;
+            let reset = Pipeline::standard().reset(&store, &paths, id, &stage, from)?;
+            outln!("#{id} will redo {}", reset.join(", "));
+            outln!("run it with `berber run {id}`");
+            Ok(())
+        }
         Command::Remove { id } => {
             open_store(&paths)?.remove_stream(id)?;
             let dir = paths.stream_dir_path(id);
             if dir.exists() {
                 std::fs::remove_dir_all(&dir)?;
             }
-            println!("removed #{id}");
+            outln!("removed #{id}");
             Ok(())
         }
         Command::Config { action } => config(&paths, action),
         Command::Paths => {
-            println!("data dir:    {}", paths.data_dir().display());
-            println!("database:    {}", paths.db_path().display());
-            println!("config file: {}", paths.config_path().display());
+            outln!("data dir:    {}", paths.data_dir().display());
+            outln!("database:    {}", paths.db_path().display());
+            outln!("config file: {}", paths.config_path().display());
             Ok(())
         }
         Command::Tools { action } => tools(&paths, action),
@@ -237,7 +281,7 @@ fn add(paths: &Paths, input: &str) -> Result<()> {
     } else {
         "already added"
     };
-    println!(
+    outln!(
         "{prefix} #{} {} {}",
         stream.id,
         stream.source.kind(),
@@ -249,7 +293,7 @@ fn add(paths: &Paths, input: &str) -> Result<()> {
 fn list(paths: &Paths) -> Result<()> {
     let streams = open_store(paths)?.streams()?;
     if streams.is_empty() {
-        println!("No streams yet. Add one with: berber add <twitch-vod-url-or-video-file>");
+        outln!("No streams yet. Add one with: berber add <twitch-vod-url-or-video-file>");
         return Ok(());
     }
     let id_width = streams
@@ -258,12 +302,15 @@ fn list(paths: &Paths) -> Result<()> {
         .max()
         .unwrap_or(0)
         .max(2);
-    println!(
+    outln!(
         "{:<id_width$}  {:<6}  {:<7}  {:<10}  TITLE",
-        "ID", "KIND", "STATUS", "ADDED"
+        "ID",
+        "KIND",
+        "STATUS",
+        "ADDED"
     );
     for stream in &streams {
-        println!(
+        outln!(
             "{:<id_width$}  {:<6}  {:<7}  {:<10}  {}",
             format!("#{}", stream.id),
             stream.source.kind().as_str(),
@@ -308,7 +355,7 @@ fn run_streams(paths: &Paths, ids: Vec<i64>) -> Result<()> {
         streams
     };
     if streams.is_empty() {
-        println!("nothing to run; every stream is done");
+        outln!("nothing to run; every stream is done");
         return Ok(());
     }
 
@@ -327,7 +374,7 @@ fn run_streams(paths: &Paths, ids: Vec<i64>) -> Result<()> {
         if interrupted.load(Ordering::Relaxed)
             && let Some(worker) = worker.take()
         {
-            println!("cancelling...");
+            outln!("cancelling...");
             worker.shutdown();
         }
         match events.recv_timeout(Duration::from_millis(100)) {
@@ -338,7 +385,7 @@ fn run_streams(paths: &Paths, ids: Vec<i64>) -> Result<()> {
     }
     drop(worker);
 
-    println!();
+    outln!();
     let mut failed = 0;
     for stream in &streams {
         let stream = store.stream(stream.id)?.unwrap_or_else(|| stream.clone());
@@ -351,7 +398,7 @@ fn run_streams(paths: &Paths, ids: Vec<i64>) -> Result<()> {
             Some(Ended::Cancelled) => ("cancelled", title(&stream)),
             None => ("not run", title(&stream)),
         };
-        println!("#{:<4} {label:<9}  {detail}", stream.id);
+        outln!("#{:<4} {label:<9}  {detail}", stream.id);
     }
     if interrupted.load(Ordering::Relaxed) {
         bail!("interrupted");
@@ -385,7 +432,7 @@ struct Printed {
 impl EventPrinter {
     fn print(&mut self, event: &Event) {
         match event {
-            Event::StageStarted { stream_id, stage } => println!("#{stream_id} {stage}..."),
+            Event::StageStarted { stream_id, stage } => outln!("#{stream_id} {stage}..."),
             Event::Progress {
                 stream_id,
                 stage,
@@ -411,11 +458,11 @@ impl EventPrinter {
                     },
                 );
                 match message {
-                    Some(message) => println!("#{stream_id} {stage} {percent:>3}%  {message}"),
-                    None => println!("#{stream_id} {stage} {percent:>3}%"),
+                    Some(message) => outln!("#{stream_id} {stage} {percent:>3}%  {message}"),
+                    None => outln!("#{stream_id} {stage} {percent:>3}%"),
                 }
             }
-            Event::StageFinished { stream_id, stage } => println!("#{stream_id} {stage} done"),
+            Event::StageFinished { stream_id, stage } => outln!("#{stream_id} {stage} done"),
             Event::StreamFinished { stream_id } => {
                 self.ended.insert(*stream_id, Ended::Done);
             }
@@ -425,15 +472,15 @@ impl EventPrinter {
                 error,
             } => {
                 match stage {
-                    Some(stage) => println!("#{stream_id} {stage} failed: {error}"),
-                    None => println!("#{stream_id} failed: {error}"),
+                    Some(stage) => outln!("#{stream_id} {stage} failed: {error}"),
+                    None => outln!("#{stream_id} failed: {error}"),
                 }
                 self.ended.insert(*stream_id, Ended::Failed(error.clone()));
             }
             Event::StreamCancelled { stream_id, stage } => {
                 match stage {
-                    Some(stage) => println!("#{stream_id} {stage} cancelled"),
-                    None => println!("#{stream_id} cancelled"),
+                    Some(stage) => outln!("#{stream_id} {stage} cancelled"),
+                    None => outln!("#{stream_id} cancelled"),
                 }
                 self.ended.insert(*stream_id, Ended::Cancelled);
             }
@@ -444,25 +491,27 @@ impl EventPrinter {
 fn status(paths: &Paths, id: i64) -> Result<()> {
     let store = open_store(paths)?;
     let stream = store.stream(id)?.ok_or(Error::StreamNotFound(id))?;
-    println!("#{} {}", stream.id, title(&stream));
-    println!("  kind      {}  {}", stream.source.kind(), stream.source);
+    outln!("#{} {}", stream.id, title(&stream));
+    outln!("  kind      {}  {}", stream.source.kind(), stream.source);
     if let Some(channel) = &stream.channel {
-        println!("  channel   {channel}");
+        outln!("  channel   {channel}");
     }
     let duration = stream.duration_s.map_or_else(|| "-".to_string(), hms);
-    println!("  duration  {duration}");
-    println!("  status    {}", stream.status);
+    outln!("  duration  {duration}");
+    outln!("  status    {}", stream.status);
     if let Some(error) = &stream.error {
-        println!("  error     {error}");
+        outln!("  error     {error}");
     }
 
     let jobs = store.jobs(id)?;
     let stages = Pipeline::standard().stage_names();
     let width = stages.iter().map(|s| s.len()).max().unwrap_or(0).max(5);
-    println!();
-    println!(
+    outln!();
+    outln!(
         "{:<width$}  {:<9}  {:>8}  ERROR",
-        "STAGE", "STATUS", "PROGRESS"
+        "STAGE",
+        "STATUS",
+        "PROGRESS"
     );
     for stage in stages {
         let job = jobs.iter().find(|job| job.stage == stage);
@@ -474,15 +523,15 @@ fn status(paths: &Paths, id: i64) -> Result<()> {
             status.as_str(),
             percent
         );
-        println!("{}", line.trim_end());
+        outln!("{}", line.trim_end());
     }
 
     let usage = ask::read_usage(&paths.usage_path(id));
     if !usage.is_empty() {
-        println!();
-        println!("CLAUDE");
+        outln!();
+        outln!("CLAUDE");
         for (stage, spend) in &usage {
-            println!("{stage:<width$}  {}", spend.summary());
+            outln!("{stage:<width$}  {}", spend.summary());
         }
     }
     Ok(())
@@ -518,7 +567,7 @@ fn render(paths: &Paths, id: i64, numbers: Vec<i64>, force: bool) -> Result<()> 
         Render {
             positions: numbers.clone(),
             force,
-            edits_only: false,
+            ..Render::default()
         },
     )?;
     let (shorts, _) = stream_shorts(paths, id)?;
@@ -534,7 +583,7 @@ fn render(paths: &Paths, id: i64, numbers: Vec<i64>, force: bool) -> Result<()> 
             .and_then(|meta| meta.modified())
             .is_ok_and(|at| at >= started);
         let label = if fresh { "rendered" } else { "up to date" };
-        println!(
+        outln!(
             "{:>3}  {label:<10}  {:>6.1} s  {:<12}  {:>9}  {}",
             short.position,
             rendered.seconds,
@@ -546,17 +595,18 @@ fn render(paths: &Paths, id: i64, numbers: Vec<i64>, force: bool) -> Result<()> 
     Ok(())
 }
 
-fn edit(paths: &Paths, id: i64, number: i64) -> Result<()> {
+fn edit(paths: &Paths, id: i64, number: i64, reset: bool) -> Result<()> {
     run_render_stages(
         paths,
         id,
         Render {
             positions: vec![number],
-            force: false,
             edits_only: true,
+            reset,
+            ..Render::default()
         },
     )?;
-    println!("{}", paths.edit_path(id, number).display());
+    outln!("{}", paths.edit_path(id, number).display());
     Ok(())
 }
 
@@ -580,9 +630,9 @@ fn export(paths: &Paths, id: i64, numbers: &[i64], to: Option<std::path::PathBuf
         settings.censor,
     )?;
     for done in &exported {
-        println!("{:>3}  {}", done.position, done.video.display());
+        outln!("{:>3}  {}", done.position, done.video.display());
         if done.stale {
-            println!(
+            outln!(
                 "     note: its edit changed since it was rendered; run `berber render {id} {}`",
                 done.position
             );
@@ -620,19 +670,24 @@ fn list_shorts(paths: &Paths, id: i64) -> Result<()> {
     let (shorts, done) = stream_shorts(paths, id)?;
     if shorts.is_empty() {
         if done {
-            println!("#{id} has no shorts that scored high enough");
+            outln!("#{id} has no shorts that scored high enough");
             return Ok(());
         }
         bail!("#{id} has no shorts yet; run `berber run {id}`");
     }
     let censor = Settings::load(&paths.config_path())?.censor;
-    println!(
+    outln!(
         "{:>3}  {:>5}  {:<7}  {:<7}  {:>5}  {:<8}  TITLE",
-        "#", "SCORE", "START", "END", "LEN", "STATUS"
+        "#",
+        "SCORE",
+        "START",
+        "END",
+        "LEN",
+        "STATUS"
     );
     for short in &shorts {
         let title = short.title.as_deref().unwrap_or("");
-        println!(
+        outln!(
             "{:>3}  {:>5}  {:<7}  {:<7}  {:>5}  {:<8}  {}",
             short.position,
             short
@@ -656,21 +711,26 @@ fn show_short(paths: &Paths, id: i64, number: i64) -> Result<()> {
     let censor = Settings::load(&paths.config_path())?.censor;
     let shown =
         |text: &Option<String>| berber_core::censor::shown(text.as_deref().unwrap_or(""), censor);
-    println!("{}  {}", short.position, shown(&short.title));
+    outln!("{}  {}", short.position, shown(&short.title));
     let score = short
         .score
         .map_or_else(|| "-".into(), |s| format!("{s:.0}/10"));
-    println!("  score     {score}");
+    outln!("  score     {score}");
     match &short.reject_reason {
-        Some(reason) => println!("  status    {} ({reason})", short.status),
-        None => println!("  status    {}", short.status),
+        Some(reason) => outln!("  status    {} ({reason})", short.status),
+        None => outln!("  status    {}", short.status),
+    }
+    match (short.layout, &short.layout_why) {
+        (Some(layout), Some(why)) => outln!("  layout    {layout} ({why})"),
+        (Some(layout), None) => outln!("  layout    {layout}"),
+        (None, _) => {}
     }
     let ranges: Vec<String> = short
         .ranges
         .iter()
         .map(|&(start, end)| format!("{} - {}", clock(start), clock(end)))
         .collect();
-    println!(
+    outln!(
         "  ranges    {}  ({})",
         ranges.join(", "),
         minutes(short.duration())
@@ -682,7 +742,7 @@ fn show_short(paths: &Paths, id: i64, number: i64) -> Result<()> {
         } else {
             format!("{:.0} s after", -at)
         };
-        println!(
+        outln!(
             "  chat      {}: {}  ({when})",
             message.user,
             berber_core::censor::shown(&message.text, censor)
@@ -692,23 +752,24 @@ fn show_short(paths: &Paths, id: i64, number: i64) -> Result<()> {
         let cost = short
             .cost_usd
             .map_or_else(String::new, |cost| format!(", ${cost:.2}"));
-        println!(
+        outln!(
             "  model     {model}, {} tokens in, {} out{cost}",
-            short.input_tokens, short.output_tokens
+            short.input_tokens,
+            short.output_tokens
         );
     }
-    println!("  why       {}", short.why.as_deref().unwrap_or(""));
-    println!();
-    println!("{}", shown(&short.description));
+    outln!("  why       {}", short.why.as_deref().unwrap_or(""));
+    outln!();
+    outln!("{}", shown(&short.description));
 
     let path = paths.transcript_path(id);
     if path.exists() {
-        println!();
+        outln!();
         let words = moments::words(&transcript::read(&path)?);
         for (i, &(start, end)) in short.ranges.iter().enumerate() {
             if i > 0 {
                 let skipped = start - short.ranges[i - 1].1;
-                println!("  ... {skipped:.0} s left out ...");
+                outln!("  ... {skipped:.0} s left out ...");
             }
             let inside: Vec<moments::Word> = words
                 .iter()
@@ -716,7 +777,7 @@ fn show_short(paths: &Paths, id: i64, number: i64) -> Result<()> {
                 .cloned()
                 .collect();
             for line in moments::lines(&inside, 12.0) {
-                println!("{}  {}", hms(line.start), line.text);
+                outln!("{}  {}", hms(line.start), line.text);
             }
         }
     }
@@ -744,13 +805,13 @@ fn chat(paths: &Paths, id: i64, limit: Option<usize>) -> Result<()> {
             .iter()
             .any(|job| job.stage == "chat" && job.status == JobStatus::Done);
         if fetched {
-            println!("#{id} has no chat");
+            outln!("#{id} has no chat");
             return Ok(());
         }
         bail!("the chat of #{id} has not been fetched yet; run `berber run {id}`");
     }
     for message in chat::read(&path, limit)? {
-        println!(
+        outln!(
             "{}  {}: {}",
             hms(message.offset_s),
             message.user,
@@ -777,9 +838,9 @@ fn print_transcript(paths: &Paths, id: i64, from: Option<f64>, limit: Option<usi
         .take(limit.unwrap_or(usize::MAX));
     for segment in lines {
         if segment.lang.is_empty() || primary.is_empty() || segment.lang == primary {
-            println!("{}  {}", hms(segment.start), segment.text);
+            outln!("{}  {}", hms(segment.start), segment.text);
         } else {
-            println!(
+            outln!(
                 "{}  [{}] {}",
                 hms(segment.start),
                 segment.lang,
@@ -824,14 +885,14 @@ fn config(paths: &Paths, action: Option<ConfigAction>) -> Result<()> {
     match action {
         None => {
             for key in Settings::KEYS {
-                println!("{key} = {}", settings.get(key)?);
+                outln!("{key} = {}", settings.get(key)?);
             }
         }
-        Some(ConfigAction::Get { key }) => println!("{}", settings.get(&key)?),
+        Some(ConfigAction::Get { key }) => outln!("{}", settings.get(&key)?),
         Some(ConfigAction::Set { key, value }) => {
             settings.set(&key, &value)?;
             settings.save(&path)?;
-            println!("{key} = {}", settings.get(&key)?);
+            outln!("{key} = {}", settings.get(&key)?);
         }
     }
     Ok(())
@@ -844,16 +905,16 @@ fn tools(paths: &Paths, action: Option<ToolsAction>) -> Result<()> {
         Some(ToolsAction::Install) => {
             let missing = tools.missing();
             if missing.is_empty() {
-                println!("all tools are installed");
+                outln!("all tools are installed");
             } else {
                 let names: Vec<&str> = missing.iter().map(|t| t.as_str()).collect();
-                println!(
+                outln!(
                     "installing {} into {}",
                     names.join(", "),
                     tools.dir().display()
                 );
                 tools.install(&missing, &mut DownloadPrinter::default())?;
-                println!();
+                outln!();
             }
             print_tools(&tools);
         }
@@ -873,7 +934,7 @@ fn tools(paths: &Paths, action: Option<ToolsAction>) -> Result<()> {
                         to.as_deref().unwrap_or("?")
                     ),
                 };
-                println!("{:<8} {message}", update.tool.as_str());
+                outln!("{:<8} {message}", update.tool.as_str());
             }
         }
     }
@@ -888,15 +949,15 @@ fn models(paths: &Paths, action: Option<ModelsAction>) -> Result<()> {
         Some(ModelsAction::Install { model }) => {
             let model = model.unwrap_or(selected);
             let file = models::file(model);
-            println!(
+            outln!(
                 "installing the {model} model ({}) into {}",
                 file.name,
                 models.dir().display()
             );
             if models.install(model, &mut DownloadPrinter::default())? {
-                println!();
+                outln!();
             } else {
-                println!("already installed");
+                outln!("already installed");
             }
             print_models(&models, selected);
         }
@@ -905,7 +966,7 @@ fn models(paths: &Paths, action: Option<ModelsAction>) -> Result<()> {
 }
 
 fn print_models(models: &Models, selected: WhisperModel) {
-    println!("  {:<8}  {:<9}  {:>8}  FILE", "MODEL", "STATUS", "SIZE");
+    outln!("  {:<8}  {:<9}  {:>8}  FILE", "MODEL", "STATUS", "SIZE");
     for status in models.status() {
         let marker = if status.model == selected { '*' } else { ' ' };
         let installed = if status.installed {
@@ -913,15 +974,15 @@ fn print_models(models: &Models, selected: WhisperModel) {
         } else {
             "missing"
         };
-        println!(
+        outln!(
             "{marker} {:<8}  {installed:<9}  {:>8}  {}",
             status.model.as_str(),
             berber_core::paths::human_bytes(status.file.size),
             status.file.name
         );
     }
-    println!("* selected; change with `berber config set whisper_model <name>`");
-    println!("runs on: {}", transcript::backend());
+    outln!("* selected; change with `berber config set whisper_model <name>`");
+    outln!("runs on: {}", transcript::backend());
 }
 
 fn auth(action: AuthAction) -> Result<()> {
@@ -935,9 +996,9 @@ fn auth(action: AuthAction) -> Result<()> {
             }
             store.set(&key)?;
             match checked {
-                Ok(()) => println!("saved the key in the system keyring; it works"),
+                Ok(()) => outln!("saved the key in the system keyring; it works"),
                 Err(err) => {
-                    println!("saved the key in the system keyring, but could not check it: {err}")
+                    outln!("saved the key in the system keyring, but could not check it: {err}")
                 }
             }
         }
@@ -946,12 +1007,12 @@ fn auth(action: AuthAction) -> Result<()> {
             let found = match found {
                 Ok(Some(found)) => found,
                 Ok(None) => {
-                    println!("no API key; set one with `berber auth set-key`");
+                    outln!("no API key; set one with `berber auth set-key`");
                     return Ok(());
                 }
                 Err(err) => {
-                    println!("no API key: {err}");
-                    println!("set {} or fix the keyring", keys::ENV_VAR);
+                    outln!("no API key: {err}");
+                    outln!("set {} or fix the keyring", keys::ENV_VAR);
                     return Ok(());
                 }
             };
@@ -959,20 +1020,20 @@ fn auth(action: AuthAction) -> Result<()> {
                 KeySource::Keyring => "system keyring".to_string(),
                 KeySource::Env => format!("environment variable {}", keys::ENV_VAR),
             };
-            println!("key from {source}");
+            outln!("key from {source}");
             match ApiProvider::new(found.key, Default::default())?.verify_key() {
-                Ok(()) => println!("the key works"),
+                Ok(()) => outln!("the key works"),
                 Err(err) => bail!(err),
             }
         }
         AuthAction::Clear => {
             if store.delete()? {
-                println!("removed the key from the system keyring");
+                outln!("removed the key from the system keyring");
             } else {
-                println!("no key was stored in the system keyring");
+                outln!("no key was stored in the system keyring");
             }
             if keys::env_key().is_some() {
-                println!("{} is still set in the environment", keys::ENV_VAR);
+                outln!("{} is still set in the environment", keys::ENV_VAR);
             }
         }
     }
@@ -997,7 +1058,7 @@ fn llm_test(paths: &Paths) -> Result<()> {
         LlmKind::ClaudeCode => "Claude Code (experimental)",
         LlmKind::ApiKey => "Claude API",
     };
-    println!("provider:  {provider}");
+    outln!("provider:  {provider}");
     let llm = Llm::from_settings(&settings)?;
     let answer = llm::check(&llm)?;
     let model = if answer.fell_back() {
@@ -1009,18 +1070,22 @@ fn llm_test(paths: &Paths) -> Result<()> {
         answer.model.clone()
     };
     let usage = answer.usage;
-    println!("model:     {model}");
-    println!(
+    outln!("model:     {model}");
+    outln!(
         "tokens:    {} in, {} out, {} cache read, {} cache write",
-        usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.cache_write_tokens
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_write_tokens
     );
     if let Some(cost) = answer.cost_usd {
-        println!("cost:      ${cost:.4} (as reported by Claude Code)");
+        outln!("cost:      ${cost:.4} (as reported by Claude Code)");
     }
-    println!("duration:  {:.1}s", answer.duration.as_secs_f64());
-    println!(
+    outln!("duration:  {:.1}s", answer.duration.as_secs_f64());
+    outln!(
         "answer:    ok={} topic={:?}",
-        answer.value.ok, answer.value.topic
+        answer.value.ok,
+        answer.value.topic
     );
     Ok(())
 }
@@ -1049,12 +1114,15 @@ fn print_tools(tools: &Tools) {
         .max()
         .unwrap_or(0)
         .max(7);
-    println!(
+    outln!(
         "{:<8} {:<7}  {:<7}  {:<width$}  PATH",
-        "TOOL", "STATUS", "SOURCE", "VERSION"
+        "TOOL",
+        "STATUS",
+        "SOURCE",
+        "VERSION"
     );
     for [tool, status, origin, version, path] in rows {
-        println!("{tool:<8} {status:<7}  {origin:<7}  {version:<width$}  {path}");
+        outln!("{tool:<8} {status:<7}  {origin:<7}  {version:<width$}  {path}");
     }
 }
 
@@ -1080,13 +1148,40 @@ impl berber_core::tools::Progress for DownloadPrinter {
         self.step = Some(step);
         let mb = |bytes: u64| bytes as f64 / 1_048_576.0;
         match total {
-            Some(total) if total > 0 => println!(
+            Some(total) if total > 0 => outln!(
                 "  {file} {:>3}%  {:.1} / {:.1} MB",
                 step * 10,
                 mb(done),
                 mb(total)
             ),
-            _ => println!("  {file} {:.1} MB", mb(done)),
+            _ => outln!("  {file} {:.1} MB", mb(done)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Gone;
+
+    impl std::io::Write for Gone {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn lines_end_with_a_newline_and_a_gone_reader_shows() {
+        let mut out = Vec::new();
+        write_line(&mut out, format_args!("#{} {}", 1, "done")).unwrap();
+        write_line(&mut out, format_args!("")).unwrap();
+        assert_eq!(out, b"#1 done\n\n");
+        let err = write_line(&mut Gone, format_args!("x")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }

@@ -359,7 +359,7 @@ mod tests {
     use crate::framing::Layout;
     use crate::render::compose::compose;
     use crate::render::edit::tests::{framing, overlay, segments, short};
-    use crate::render::edit::{EndCard, Logo, generate};
+    use crate::render::edit::{EndCard, Logo, Seen, generate};
     use crate::render::encoder::PREFERENCE;
     use crate::settings::Settings;
 
@@ -375,7 +375,7 @@ mod tests {
             &short(vec![(100.0, 110.0), (130.0, 140.5)]),
             Path::new("/videos/my vod.mp4"),
             &framing(Layout::FaceScreen, Some(overlay())),
-            None,
+            &Seen::default(),
             &segments(),
             &Settings::default(),
         );

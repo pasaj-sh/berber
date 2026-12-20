@@ -3,6 +3,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::chat::ChatMessage;
+use crate::framing::Layout;
 use crate::moments::cut::{self, Ranges};
 use crate::source::Source;
 use crate::{Error, Result};
@@ -58,6 +59,10 @@ ALTER TABLE shorts ADD COLUMN model TEXT;
 ALTER TABLE shorts ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE shorts ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE shorts ADD COLUMN cost_usd REAL;
+"#,
+    r#"
+ALTER TABLE shorts ADD COLUMN layout TEXT;
+ALTER TABLE shorts ADD COLUMN layout_why TEXT;
 "#,
 ];
 
@@ -135,6 +140,9 @@ pub struct Short {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: Option<f64>,
+    /// How the short is laid out, chosen for it; unset means the stream's framing decides.
+    pub layout: Option<Layout>,
+    pub layout_why: Option<String>,
 }
 
 impl Short {
@@ -159,15 +167,15 @@ pub struct NewShort {
 }
 
 /// What storing a fresh set of shorts did to the ones already there.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShortsSync {
     pub added: usize,
     /// Pending shorts cut again exactly the same way, updated in place.
     pub updated: usize,
     /// Approved or rejected shorts, left as the user decided.
     pub decided: usize,
-    /// Pending shorts the new run no longer makes.
-    pub removed: usize,
+    /// Numbers of the pending shorts the new run no longer makes, now gone.
+    pub removed: Vec<i64>,
 }
 
 impl TryFrom<&Row<'_>> for Stream {
@@ -230,6 +238,8 @@ impl TryFrom<&Row<'_>> for Short {
             input_tokens: row.get::<_, i64>("input_tokens")?.max(0) as u64,
             output_tokens: row.get::<_, i64>("output_tokens")?.max(0) as u64,
             cost_usd: row.get("cost_usd")?,
+            layout: row.get("layout")?,
+            layout_why: row.get("layout_why")?,
         })
     }
 }
@@ -453,6 +463,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_short_layout(&self, id: i64, layout: Layout, why: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE shorts SET layout = ?2, layout_why = ?3 WHERE id = ?1",
+            params![id, layout, why],
+        )?;
+        Ok(())
+    }
+
     /// Replaces the stream's pending shorts with `shorts`, given best first. A pending short
     /// cut exactly the same way again keeps its id and number; approved and rejected shorts
     /// are never touched, and a new short that mostly repeats one of them is left out, so a
@@ -536,7 +554,7 @@ impl Store {
                 sync.decided += 1;
             } else if !kept.contains(&old.id) {
                 tx.execute("DELETE FROM shorts WHERE id = ?1", [old.id])?;
-                sync.removed += 1;
+                sync.removed.push(old.position);
             }
         }
         tx.commit()?;
@@ -891,6 +909,24 @@ mod tests {
         assert!(short.ranges.is_empty());
         assert_eq!(short.chat_message, None);
         assert_eq!((short.input_tokens, short.output_tokens), (0, 0));
+        assert_eq!((short.layout, short.layout_why.as_deref()), (None, None));
+    }
+
+    #[test]
+    fn a_short_keeps_its_layout_when_cut_the_same_again() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.add_stream(&twitch("1")).unwrap().stream.id;
+        let shorts = [new_short(&[(100.0, 160.0)], "one")];
+        store.sync_shorts(id, &shorts).unwrap();
+        let short = store.shorts(id).unwrap().remove(0);
+        assert_eq!(short.layout, None);
+        store
+            .set_short_layout(short.id, Layout::Face, Some("nothing on the screen"))
+            .unwrap();
+        store.sync_shorts(id, &shorts).unwrap();
+        let again = store.shorts(id).unwrap().remove(0);
+        assert_eq!(again.layout, Some(Layout::Face));
+        assert_eq!(again.layout_why.as_deref(), Some("nothing on the screen"));
     }
 
     #[test]
@@ -957,11 +993,12 @@ mod tests {
                 added: 1,
                 updated: 1,
                 decided: 2,
-                removed: 1
+                removed: vec![4]
             }
         );
         let again = store.sync_shorts(id, &second).unwrap();
-        assert_eq!((again.added, again.updated, again.removed), (0, 2, 0));
+        assert_eq!((again.added, again.updated), (0, 2));
+        assert!(again.removed.is_empty());
 
         let shorts = store.shorts(id).unwrap();
         let summary: Vec<(i64, &str, ShortStatus)> = shorts

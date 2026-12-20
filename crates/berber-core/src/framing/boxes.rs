@@ -214,7 +214,7 @@ fn reflect(i: isize, len: usize) -> usize {
 }
 
 /// Absolute 3x3 Sobel gradients: across (vertical edges) and down (horizontal edges).
-fn sobel(src: &[f32], width: usize, height: usize) -> (Vec<f32>, Vec<f32>) {
+pub(crate) fn sobel(src: &[f32], width: usize, height: usize) -> (Vec<f32>, Vec<f32>) {
     let at = |x: isize, y: isize| src[reflect(y, height) * width + reflect(x, width)];
     let mut gx = vec![0f32; src.len()];
     let mut gy = vec![0f32; src.len()];

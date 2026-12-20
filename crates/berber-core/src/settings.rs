@@ -4,7 +4,11 @@ use std::path::{Path, PathBuf};
 use directories::UserDirs;
 use serde::{Deserialize, Serialize};
 
+use crate::render::edit::{BubbleStyle, Corner, Font};
 use crate::{Error, Result};
+
+/// How long an end card may stay, in seconds.
+const END_CARD_SECONDS: (f64, f64) = (0.5, 10.0);
 
 text_enum! {
     #[derive(Default)]
@@ -91,7 +95,7 @@ impl LlmEffort {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub language: Language,
@@ -112,6 +116,19 @@ pub struct Settings {
     pub vocabulary: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_dir: Option<PathBuf>,
+    pub caption_font: Font,
+    pub caption_uppercase: bool,
+    /// `#RRGGBB`: the word being said.
+    pub caption_accent: String,
+    /// A PNG laid over every short.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logo: Option<PathBuf>,
+    pub logo_corner: Corner,
+    /// Text shown after the short ends; empty means no end card.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub end_card: String,
+    pub end_card_seconds: f64,
+    pub bubble_style: BubbleStyle,
 }
 
 impl Default for Settings {
@@ -128,6 +145,14 @@ impl Default for Settings {
             censor: true,
             vocabulary: Vec::new(),
             output_dir: None,
+            caption_font: Font::Inter,
+            caption_uppercase: false,
+            caption_accent: "#FFE500".into(),
+            logo: None,
+            logo_corner: Corner::TopRight,
+            end_card: String::new(),
+            end_card_seconds: 2.0,
+            bubble_style: BubbleStyle::Twitch,
         }
     }
 }
@@ -145,6 +170,14 @@ impl Settings {
         "censor",
         "vocabulary",
         "output_dir",
+        "caption_font",
+        "caption_uppercase",
+        "caption_accent",
+        "logo",
+        "logo_corner",
+        "end_card",
+        "end_card_seconds",
+        "bubble_style",
     ];
 
     /// The score a short needs to be kept: the setting, or the profile's own threshold.
@@ -159,10 +192,23 @@ impl Settings {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => return Err(Error::io(path)(err)),
         };
-        toml::from_str(&text).map_err(|source| Error::ConfigParse {
+        let settings: Self = toml::from_str(&text).map_err(|source| Error::ConfigParse {
             path: path.to_path_buf(),
             source,
-        })
+        })?;
+        settings.check()?;
+        Ok(settings)
+    }
+
+    /// What `set` refuses, for a file edited by hand.
+    fn check(&self) -> Result<()> {
+        if !is_color(&self.caption_accent) {
+            return Err(invalid_accent(&self.caption_accent));
+        }
+        if !(END_CARD_SECONDS.0..=END_CARD_SECONDS.1).contains(&self.end_card_seconds) {
+            return Err(invalid_end_card_seconds(&self.end_card_seconds.to_string()));
+        }
+        Ok(())
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -197,12 +243,24 @@ impl Settings {
             "censor" => self.censor.to_string(),
             "vocabulary" => self.vocabulary.join(", "),
             "output_dir" => self.resolved_output_dir().display().to_string(),
+            "caption_font" => self.caption_font.to_string(),
+            "caption_uppercase" => self.caption_uppercase.to_string(),
+            "caption_accent" => self.caption_accent.clone(),
+            "logo" => self
+                .logo
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            "logo_corner" => self.logo_corner.to_string(),
+            "end_card" => self.end_card.clone(),
+            "end_card_seconds" => self.end_card_seconds.to_string(),
+            "bubble_style" => self.bubble_style.to_string(),
             _ => return Err(Error::UnknownSetting(key.to_string())),
         })
     }
 
-    /// An empty `output_dir` or `min_score` value resets it to the default. `vocabulary` is a comma-separated
-    /// list.
+    /// An empty `output_dir`, `min_score`, `logo` or `end_card` value resets it to the default.
+    /// `vocabulary` is a comma-separated list. A logo must be a PNG file that is there.
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
             "language" => {
@@ -265,9 +323,90 @@ impl Settings {
             "output_dir" => {
                 self.output_dir = Some(std::path::absolute(value).map_err(Error::io(value))?)
             }
+            "caption_font" => {
+                self.caption_font = parse_value("caption_font", value, Font::parse, Font::NAMES)?
+            }
+            "caption_uppercase" => {
+                self.caption_uppercase = parse_value(
+                    "caption_uppercase",
+                    value,
+                    |text| text.parse().ok(),
+                    &["true", "false"],
+                )?
+            }
+            "caption_accent" if is_color(value) => {
+                self.caption_accent = format!("#{}", value.trim_start_matches('#').to_uppercase())
+            }
+            "caption_accent" => return Err(invalid_accent(value)),
+            "logo" if value.is_empty() => self.logo = None,
+            "logo" => {
+                let path = std::path::absolute(value).map_err(Error::io(value))?;
+                if !is_png(&path)? {
+                    return Err(Error::InvalidSetting {
+                        key: "logo",
+                        value: value.to_string(),
+                        expected: "a path to a PNG file".into(),
+                    });
+                }
+                self.logo = Some(path);
+            }
+            "logo_corner" => {
+                self.logo_corner = parse_value("logo_corner", value, Corner::parse, Corner::NAMES)?
+            }
+            "end_card" => self.end_card = value.trim().to_string(),
+            "end_card_seconds" => {
+                self.end_card_seconds = value
+                    .parse()
+                    .ok()
+                    .filter(|s| (END_CARD_SECONDS.0..=END_CARD_SECONDS.1).contains(s))
+                    .ok_or_else(|| invalid_end_card_seconds(value))?
+            }
+            "bubble_style" => {
+                self.bubble_style = parse_value(
+                    "bubble_style",
+                    value,
+                    BubbleStyle::parse,
+                    BubbleStyle::NAMES,
+                )?
+            }
             _ => return Err(Error::UnknownSetting(key.to_string())),
         }
         Ok(())
+    }
+}
+
+fn is_color(text: &str) -> bool {
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn invalid_accent(value: &str) -> Error {
+    Error::InvalidSetting {
+        key: "caption_accent",
+        value: value.to_string(),
+        expected: "a #RRGGBB color".into(),
+    }
+}
+
+fn invalid_end_card_seconds(value: &str) -> Error {
+    Error::InvalidSetting {
+        key: "end_card_seconds",
+        value: value.to_string(),
+        expected: format!(
+            "seconds from {} to {}",
+            END_CARD_SECONDS.0, END_CARD_SECONDS.1
+        ),
+    }
+}
+
+fn is_png(path: &Path) -> Result<bool> {
+    use std::io::Read;
+    let mut head = [0u8; 8];
+    match fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)) {
+        Ok(()) => Ok(&head == b"\x89PNG\r\n\x1a\n"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(err) => Err(Error::io(path)(err)),
     }
 }
 
@@ -398,6 +537,79 @@ mod tests {
         }
         assert!(reset.set("censor", "yes").is_err());
         assert!(reset.set("llm_find_model", "haiku").is_err());
+    }
+
+    #[test]
+    fn brand_kit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = Settings::default();
+        assert_eq!(settings.get("caption_font").unwrap(), "inter");
+        assert_eq!(settings.get("caption_accent").unwrap(), "#FFE500");
+        assert_eq!(settings.get("logo").unwrap(), "");
+        assert_eq!(settings.get("end_card").unwrap(), "");
+
+        let logo = dir.path().join("logo.png");
+        fs::write(&logo, b"\x89PNG\r\n\x1a\nrest of it").unwrap();
+        let not_png = dir.path().join("logo.jpg");
+        fs::write(&not_png, [0xFF, 0xD8, 0xFF, 0xE0, 0, 0, 0, 0]).unwrap();
+        settings.set("caption_font", "bricolage").unwrap();
+        settings.set("caption_uppercase", "true").unwrap();
+        settings.set("caption_accent", "00ff7f").unwrap();
+        settings.set("logo", logo.to_str().unwrap()).unwrap();
+        settings.set("logo_corner", "bottom_left").unwrap();
+        settings.set("end_card", "  Takip et!  ").unwrap();
+        settings.set("end_card_seconds", "2.5").unwrap();
+        settings.set("bubble_style", "kick").unwrap();
+        settings.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.caption_font, Font::Bricolage);
+        assert!(loaded.caption_uppercase);
+        assert_eq!(loaded.caption_accent, "#00FF7F");
+        assert_eq!(loaded.logo.as_deref(), Some(logo.as_path()));
+        assert_eq!(loaded.logo_corner, Corner::BottomLeft);
+        assert_eq!(loaded.end_card, "Takip et!");
+        assert_eq!(loaded.end_card_seconds, 2.5);
+        assert_eq!(loaded.bubble_style, BubbleStyle::Kick);
+
+        let missing = dir.path().join("missing.png");
+        let bad: [(&str, &str); 10] = [
+            ("caption_font", "comic"),
+            ("caption_uppercase", "yes"),
+            ("caption_accent", "yellow"),
+            ("caption_accent", "#FFF"),
+            ("logo", not_png.to_str().unwrap()),
+            ("logo", missing.to_str().unwrap()),
+            ("logo_corner", "center"),
+            ("end_card_seconds", "0"),
+            ("end_card_seconds", "30"),
+            ("bubble_style", "youtube"),
+        ];
+        let mut checked = loaded.clone();
+        for (key, value) in bad {
+            let err = checked.set(key, value).unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidSetting { key: k, .. } if k == key),
+                "{key} = {value}: {err}"
+            );
+        }
+        assert_eq!(checked, loaded, "nothing changed");
+
+        checked.set("logo", "").unwrap();
+        checked.set("end_card", "").unwrap();
+        assert_eq!((checked.logo, checked.end_card.as_str()), (None, ""));
+
+        fs::write(&path, "caption_accent = \"red\"\n").unwrap();
+        assert!(matches!(
+            Settings::load(&path),
+            Err(Error::InvalidSetting {
+                key: "caption_accent",
+                ..
+            })
+        ));
+        fs::write(&path, "end_card_seconds = 60.0\n").unwrap();
+        assert!(Settings::load(&path).is_err());
     }
 
     #[test]

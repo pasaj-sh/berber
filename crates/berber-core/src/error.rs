@@ -45,6 +45,10 @@ pub enum Error {
     NonUtf8Path(PathBuf),
     #[error("no stream #{0}")]
     StreamNotFound(i64),
+    #[error("unknown stage `{stage}` (stages: {known})")]
+    UnknownStage { stage: String, known: String },
+    #[error("#{0} is running; wait for it or cancel it first")]
+    StreamRunning(i64),
     #[error(
         "berber cannot download {tool} for {os}/{arch}; install it yourself and make sure it is on PATH"
     )]
