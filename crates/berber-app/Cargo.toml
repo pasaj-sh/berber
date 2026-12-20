@@ -1,0 +1,20 @@
+[package]
+name = "berber-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+cpal = "0.18.2"
+env_logger = "0.11.13"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+
+image = { version = "0.25", default-features = false }
+rtrb = "0.4.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
