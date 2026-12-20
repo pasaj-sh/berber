@@ -76,6 +76,15 @@ pub struct Spec {
     pub find_min_score: f64,
     /// Shorts below this are dropped, unless the `min_score` setting says otherwise.
     pub min_score: u8,
+    /// A stream should give at least one short per this many seconds: when fewer reach the
+    /// minimum score, the best of those one point below it are kept too, up to that many.
+    pub floor_every_s: f64,
+    /// Whether cutting a short also looks at frames of it: in games, what happens on screen is
+    /// often the payoff.
+    pub sees_frames: bool,
+    /// A camera box at least this share of the picture's height may fill a short alone; a
+    /// smaller one would be scaled up into a blur, so it is only shown small.
+    pub face_alone_h: f64,
     pub weights: Weights,
 }
 
@@ -158,6 +167,15 @@ impl Spec {
             .replace("{segment_max}", &minutes(self.segment_s.1))
             .replace("{short_min}", &seconds(self.short_s.0))
             .replace("{short_max}", &seconds(self.short_s.1))
+            .replace(
+                "{frames}",
+                if self.sees_frames {
+                    templates::FRAMES
+                } else {
+                    ""
+                },
+            )
+            .replace("{dead_air}", &seconds(crate::moments::cut::DEAD_AIR_S))
             .replace("{language}", language_name(language))
     }
 }

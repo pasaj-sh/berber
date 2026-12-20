@@ -171,6 +171,298 @@ impl Motion {
     }
 }
 
+/// Borders that stay put while the rest of the picture changes, such as a camera box over a
+/// game, found across frames seconds apart.
+pub struct Lines {
+    width: usize,
+    height: usize,
+    /// For each column `x`, how many rows have a border between `x - 1` and `x`, summed down;
+    /// `(height + 1) x width`.
+    columns: Vec<u32>,
+    /// For each row `y`, how many columns have a border between `y - 1` and `y`, summed
+    /// along; `height x (width + 1)`.
+    rows: Vec<u32>,
+}
+
+/// An edge this strong in most frames is a border...
+const EDGE: f32 = 60.0;
+/// ...and so is a step this big in how much pixels change from frame to frame.
+const CHANGE_STEP: f32 = 12.0;
+/// The change on each side is measured this far from the line, over this many pixels.
+const STRIP: (usize, usize) = (1, 4);
+/// A box whose every side is a border for this share of its length is a drawn box.
+pub(crate) const LINE: f64 = 0.7;
+/// Each side of the box is looked for among this many of the strongest lines, this far apart.
+const LINE_CANDIDATES: usize = 10;
+const LINE_APART: usize = 3;
+/// A side whose line goes on past the box this strongly is some other edge.
+const RUNS_ON: f64 = 0.8;
+/// Where a line is this strong in most places, lines say nothing.
+const BUSY: f64 = 0.6;
+/// Of boxes scoring nearly the best, the biggest is kept: lines inside a camera (a shelf, a
+/// door) can frame a face too.
+const NEARLY: f64 = 0.95;
+
+impl Lines {
+    /// `None` without a frame, or with frames of different sizes.
+    pub fn new(frames: &[Gray]) -> Option<Self> {
+        let first = frames.first()?;
+        let (width, height) = (first.width, first.height);
+        if width < 3
+            || height < 3
+            || frames
+                .iter()
+                .any(|f| f.width != width || f.height != height || f.data.len() != width * height)
+        {
+            return None;
+        }
+        let (gxs, gys): (Vec<Vec<f32>>, Vec<Vec<f32>>) = frames
+            .iter()
+            .map(|frame| {
+                let gray: Vec<f32> = frame.data.iter().map(|&v| f32::from(v)).collect();
+                sobel(&gray, width, height)
+            })
+            .unzip();
+        let middle = (frames.len() - 1) / 2;
+        let mut values = vec![0f32; frames.len()];
+        let mut persistent = |all: &[Vec<f32>]| {
+            (0..width * height)
+                .map(|i| {
+                    for (value, g) in values.iter_mut().zip(all) {
+                        *value = g[i];
+                    }
+                    *values.select_nth_unstable_by(middle, f32::total_cmp).1
+                })
+                .collect::<Vec<f32>>()
+        };
+        let gx = persistent(&gxs);
+        let gy = persistent(&gys);
+
+        let n = frames.len() as f32;
+        let spread: Vec<f32> = (0..width * height)
+            .map(|i| {
+                let mean = frames.iter().map(|f| f32::from(f.data[i])).sum::<f32>() / n;
+                let var = frames
+                    .iter()
+                    .map(|f| (f32::from(f.data[i]) - mean).powi(2))
+                    .sum::<f32>()
+                    / n;
+                var.sqrt()
+            })
+            .collect();
+        // Sums of the spread along rows and down columns, to average strips beside a line.
+        let mut along = vec![0f32; height * (width + 1)];
+        for y in 0..height {
+            for x in 0..width {
+                along[y * (width + 1) + x + 1] = along[y * (width + 1) + x] + spread[y * width + x];
+            }
+        }
+        let mut down = vec![0f32; (height + 1) * width];
+        for y in 0..height {
+            for x in 0..width {
+                down[(y + 1) * width + x] = down[y * width + x] + spread[y * width + x];
+            }
+        }
+        let (gap, strip) = STRIP;
+        let strip_x = |y: usize, x0: usize, x1: usize| {
+            let (x0, x1) = (x0.min(width), x1.min(width));
+            if x1 <= x0 {
+                return 0.0;
+            }
+            (along[y * (width + 1) + x1] - along[y * (width + 1) + x0]) / (x1 - x0) as f32
+        };
+        let strip_y = |x: usize, y0: usize, y1: usize| {
+            let (y0, y1) = (y0.min(height), y1.min(height));
+            if y1 <= y0 {
+                return 0.0;
+            }
+            (down[y1 * width + x] - down[y0 * width + x]) / (y1 - y0) as f32
+        };
+
+        // A step in change shows a little either side of where it is; only its peak counts.
+        let step_x = |y: usize, x: usize| {
+            let before = strip_x(y, x.saturating_sub(gap + strip), x.saturating_sub(gap));
+            (before - strip_x(y, x + gap, x + gap + strip)).abs()
+        };
+        let step_y = |x: usize, y: usize| {
+            let before = strip_y(x, y.saturating_sub(gap + strip), y.saturating_sub(gap));
+            (before - strip_y(x, y + gap, y + gap + strip)).abs()
+        };
+        let peak =
+            |at: f32, before: f32, after: f32| at >= CHANGE_STEP && at >= before && at >= after;
+        let mut columns = vec![0u32; (height + 1) * width];
+        for y in 0..height {
+            for x in 1..width {
+                let edge = gx[y * width + x - 1].max(gx[y * width + x]) >= EDGE;
+                let step = peak(step_x(y, x), step_x(y, x - 1), step_x(y, x + 1));
+                columns[(y + 1) * width + x] = columns[y * width + x] + u32::from(edge || step);
+            }
+        }
+        let mut rows = vec![0u32; height * (width + 1)];
+        for y in 1..height {
+            for x in 0..width {
+                let edge = gy[(y - 1) * width + x].max(gy[y * width + x]) >= EDGE;
+                let step = peak(step_y(x, y), step_y(x, y - 1), step_y(x, y + 1));
+                rows[y * (width + 1) + x + 1] = rows[y * (width + 1) + x] + u32::from(edge || step);
+            }
+        }
+        Some(Self {
+            width,
+            height,
+            columns,
+            rows,
+        })
+    }
+
+    /// The share of rows `y0..y1` with a border just left of column `x`; at the picture's own
+    /// edge, `None`.
+    fn column(&self, x: usize, y0: usize, y1: usize) -> Option<f64> {
+        if x == 0 || x >= self.width || y1 <= y0 {
+            return None;
+        }
+        let at = |y: usize| f64::from(self.columns[y * self.width + x]);
+        Some((at(y1) - at(y0)) / (y1 - y0) as f64)
+    }
+
+    /// The share of columns `x0..x1` with a border just above row `y`; at the picture's own
+    /// edge, `None`.
+    fn row(&self, y: usize, x0: usize, x1: usize) -> Option<f64> {
+        if y == 0 || y >= self.height || x1 <= x0 {
+            return None;
+        }
+        let at = |x: usize| f64::from(self.rows[y * (self.width + 1) + x]);
+        Some((at(x1) - at(x0)) / (x1 - x0) as f64)
+    }
+
+    /// Whether a side of `rect` is part of a line that runs on well past it, like the edge
+    /// of a bar across the screen: the edge of something else, not of a box.
+    fn runs_on(&self, rect: Rect) -> bool {
+        let Rect { x, y, w, h } = rect;
+        let long = |from: usize, to: usize, length: usize| to >= from + (length / 2).max(8);
+        let row_runs = |ry: usize| {
+            (long(0, x, w) && self.row(ry, 0, x).is_some_and(|s| s >= RUNS_ON))
+                || (long(x + w, self.width, w)
+                    && self
+                        .row(ry, x + w, self.width)
+                        .is_some_and(|s| s >= RUNS_ON))
+        };
+        let column_runs = |cx: usize| {
+            (long(0, y, h) && self.column(cx, 0, y).is_some_and(|s| s >= RUNS_ON))
+                || (long(y + h, self.height, h)
+                    && self
+                        .column(cx, y + h, self.height)
+                        .is_some_and(|s| s >= RUNS_ON))
+        };
+        row_runs(y) || row_runs(y + h) || column_runs(x) || column_runs(x + w)
+    }
+
+    /// How surely `rect` is a drawn box, `0.0..=1.0`: its weakest side, the picture's edges not
+    /// counting. `None` when fewer than two sides are inside the picture.
+    pub fn score(&self, rect: Rect) -> Option<f64> {
+        let Rect { x, y, w, h } = rect;
+        let sides = [
+            self.column(x, y, y + h),
+            self.column(x + w, y, y + h),
+            self.row(y, x, x + w),
+            self.row(y + h, x, x + w),
+        ];
+        let inside: Vec<f64> = sides.into_iter().flatten().collect();
+        (inside.len() >= 2).then(|| inside.into_iter().fold(f64::INFINITY, f64::min))
+    }
+
+    /// The strongest lines across `range`, by `strength`, and the picture's edge `edge`; and
+    /// how strong a line there usually is.
+    fn candidates(
+        range: std::ops::Range<usize>,
+        edge: Option<usize>,
+        strength: impl Fn(usize) -> Option<f64>,
+    ) -> (Vec<usize>, f64) {
+        let mut values: Vec<(usize, f64)> =
+            range.filter_map(|i| strength(i).map(|s| (i, s))).collect();
+        values.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let usual = values.get(values.len() / 2).map_or(0.0, |v| v.1);
+        let mut found: Vec<usize> = Vec::new();
+        for &(i, _) in &values {
+            if found.len() == LINE_CANDIDATES {
+                break;
+            }
+            if found.iter().all(|f| f.abs_diff(i) >= LINE_APART) {
+                found.push(i);
+            }
+        }
+        found.extend(edge);
+        (found, usual)
+    }
+
+    /// `None` when no box is clear enough, or when the picture around the face is so busy
+    /// (text, a frameless camera over a desktop) that lines are everywhere.
+    pub fn frame_around(&self, face: Rect, max: (usize, usize)) -> Option<Found> {
+        let (width, height) = (self.width, self.height);
+        let face_x1 = (face.x + face.w).min(width);
+        let face_y1 = (face.y + face.h).min(height);
+        let (max_w, max_h) = (max.0.min(width), max.1.min(height));
+        // Sides are first looked for beside the face and below it, where the camera surely
+        // is: across the face's height and the next, and from one face width left of it to
+        // one right.
+        let band_y = (face.y, (face.y + 2 * face.h).min(height));
+        let band_x = (face.x.saturating_sub(face.w), (face_x1 + face.w).min(width));
+        let (lefts, lefts_usual) = Self::candidates(
+            face_x1.saturating_sub(max_w)..face.x,
+            (face_x1 <= max_w).then_some(0),
+            |x| self.column(x, band_y.0, band_y.1),
+        );
+        let (rights, rights_usual) = Self::candidates(
+            face_x1 + 1..(face.x + max_w).min(width),
+            (face.x + max_w >= width).then_some(width),
+            |x| self.column(x, band_y.0, band_y.1),
+        );
+        let (tops, tops_usual) = Self::candidates(
+            face_y1.saturating_sub(max_h)..face.y,
+            (face_y1 <= max_h).then_some(0),
+            |y| self.row(y, band_x.0, band_x.1),
+        );
+        let (bottoms, bottoms_usual) = Self::candidates(
+            face_y1 + 1..(face.y + max_h).min(height),
+            (face.y + max_h >= height).then_some(height),
+            |y| self.row(y, band_x.0, band_x.1),
+        );
+        if [lefts_usual, rights_usual, tops_usual, bottoms_usual]
+            .iter()
+            .any(|usual| *usual >= BUSY)
+        {
+            return None;
+        }
+        let mut found: Vec<Found> = Vec::new();
+        for &x0 in &lefts {
+            for &x1 in &rights {
+                for &y0 in &tops {
+                    for &y1 in &bottoms {
+                        let (w, h) = (x1 - x0, y1 - y0);
+                        let aspect = w as f64 / h as f64;
+                        let small_face = (face.w * face.h) as f64 <= 0.15 * (w * h) as f64;
+                        if w > max_w || h > max_h || !(0.75..=2.4).contains(&aspect) || !small_face
+                        {
+                            continue;
+                        }
+                        let rect = Rect { x: x0, y: y0, w, h };
+                        if self.runs_on(rect) {
+                            continue;
+                        }
+                        if let Some(score) = self.score(rect).filter(|s| *s >= LINE) {
+                            found.push(Found { score, rect });
+                        }
+                    }
+                }
+            }
+        }
+        let best = found.iter().map(|f| f.score).fold(0.0, f64::max);
+        found
+            .into_iter()
+            .filter(|f| f.score >= best * NEARLY)
+            .max_by_key(|f| f.rect.w * f.rect.h)
+    }
+}
+
 fn blur(src: &[f32], width: usize, height: usize, sigma: f32) -> Vec<f32> {
     let radius = (sigma * 4.0).round() as isize;
     let kernel: Vec<f32> = (-radius..=radius)
@@ -323,6 +615,136 @@ pub(crate) mod tests {
         };
         let still = motion.score(elsewhere);
         assert!(still < found.score / 5.0, "{still} for a still part");
+    }
+
+    /// Frames of a game that keeps changing, with a camera box at `cam` showing a still room
+    /// (soft shading, no drawn frame) and a face; frames seconds apart.
+    fn game_frames(width: usize, height: usize, cam: Rect, count: usize) -> Vec<Gray> {
+        let mut seed = 11u32;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        (0..count)
+            .map(|k| {
+                let mut data = vec![0u8; width * height];
+                // A blob that moves from frame to frame, sometimes as dark as the room.
+                let (bx, by) = (noise() as usize % width, noise() as usize % height);
+                let shade = (noise() % 200) as u8;
+                let (px, py) = (k * 5, k * 7);
+                for y in 0..height {
+                    for x in 0..width {
+                        let near = x.abs_diff(bx) < 60 && y.abs_diff(by) < 40;
+                        let base = (((x + px) / 16 + (y + py) / 16) * 23) % 256;
+                        data[y * width + x] = if near { shade } else { base as u8 };
+                    }
+                }
+                for y in cam.y..cam.y + cam.h {
+                    for x in cam.x..cam.x + cam.w {
+                        let room = 40 + ((x - cam.x) * 60 / cam.w) as u8 + (noise() % 4) as u8;
+                        data[y * width + x] = room;
+                    }
+                }
+                let face = (cam.x + cam.w / 2 - 10, cam.y + cam.h / 3);
+                for y in face.1..face.1 + 26 {
+                    for x in face.0..face.0 + 20 {
+                        data[y * width + x] = 180 + (noise() % 20) as u8;
+                    }
+                }
+                Gray {
+                    width,
+                    height,
+                    data,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finds_a_camera_box_over_a_game_from_its_border() {
+        let (width, height) = (480, 270);
+        let cam = Rect {
+            x: 300,
+            y: 150,
+            w: 120,
+            h: 110,
+        };
+        let frames = game_frames(width, height, cam, 7);
+        let lines = Lines::new(&frames).unwrap();
+        let face = Rect {
+            x: cam.x + cam.w / 2 - 10,
+            y: cam.y + cam.h / 3,
+            w: 20,
+            h: 26,
+        };
+        let found = lines.frame_around(face, (240, 189)).unwrap();
+        let r = found.rect;
+        assert!(
+            r.x.abs_diff(cam.x) <= 2
+                && r.y.abs_diff(cam.y) <= 2
+                && (r.x + r.w).abs_diff(cam.x + cam.w) <= 2
+                && (r.y + r.h).abs_diff(cam.y + cam.h) <= 2,
+            "{found:?}"
+        );
+        assert!(found.score >= 0.9, "{found:?}");
+        let inside = Rect {
+            x: cam.x + 20,
+            y: cam.y + 10,
+            w: 80,
+            h: 80,
+        };
+        assert!(
+            lines.score(inside).unwrap() < 0.5,
+            "no border inside the camera"
+        );
+    }
+
+    #[test]
+    fn a_camera_box_may_touch_the_picture_edge() {
+        let (width, height) = (480, 270);
+        let cam = Rect {
+            x: 330,
+            y: 140,
+            w: 150,
+            h: 130,
+        };
+        let frames = game_frames(width, height, cam, 5);
+        let lines = Lines::new(&frames).unwrap();
+        let face = Rect {
+            x: cam.x + cam.w / 2 - 10,
+            y: cam.y + cam.h / 3,
+            w: 20,
+            h: 26,
+        };
+        let r = lines.frame_around(face, (240, 189)).unwrap().rect;
+        assert_eq!((r.x + r.w, r.y + r.h), (width, height), "{r:?}");
+        assert!(
+            r.x.abs_diff(cam.x) <= 2 && r.y.abs_diff(cam.y) <= 2,
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn lines_everywhere_say_nothing() {
+        let (width, height) = (240, 135);
+        let frame = |shift: usize| Gray {
+            width,
+            height,
+            data: (0..width * height)
+                .map(|i| if (i % width + shift) % 4 < 2 { 230 } else { 20 })
+                .collect(),
+        };
+        let lines = Lines::new(&[frame(0), frame(1), frame(2)]).unwrap();
+        let face = Rect {
+            x: 100,
+            y: 50,
+            w: 16,
+            h: 20,
+        };
+        assert_eq!(lines.frame_around(face, (120, 94)), None);
+        assert!(Lines::new(&[]).is_none());
     }
 
     #[test]

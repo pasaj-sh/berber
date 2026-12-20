@@ -1,6 +1,6 @@
 //! Where the streamer is in the picture: the camera box, or a camera that fills the screen,
-//! and the part of the screen worth showing. Found once per stream from frames sampled across
-//! it and stored as `framing.json`; each short's edit starts from it.
+//! and the part of the screen worth showing. Streams switch scenes, so each short is looked
+//! at in its own frames; `framing.json`, found across the whole stream, is only the fallback.
 
 use std::path::Path;
 
@@ -14,10 +14,10 @@ pub mod boxes;
 pub mod faces;
 
 pub use activity::Activity;
-pub use boxes::{Gray, Motion};
+pub use boxes::{Gray, Lines, Motion};
 pub use faces::{Face, Faces};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Frames are looked at this wide; boxes are scaled back to the video's own pixels.
 pub const ANALYSIS_WIDTH: usize = 960;
@@ -39,6 +39,26 @@ const CHECK_SCORE: f32 = 0.5;
 const INSET: f64 = 0.025;
 /// Boxes this alike are one place.
 const SAME_BOX: f64 = 0.5;
+/// Looking at a short, a face this sure counts: a face in a small camera box, looking down,
+/// scores low, and only a face with a drawn box around it is taken for the camera.
+const SHORT_FACE_SCORE: f32 = 0.45;
+/// A big face must be found this surely to mean a camera filling the picture.
+const BIG_FACE_SCORE: f32 = 0.7;
+/// Faces whose centers are within this many face widths are the same person in the same place.
+const SAME_PLACE: f32 = 1.5;
+/// A box found in a short must cover this much of the stream's box around the same face.
+const COVERS: f64 = 0.8;
+/// Places with faces tried for a camera box, most seen first.
+const PLACES: usize = 4;
+/// A camera box is at most this share of the picture across and down.
+const MAX_BOX: (f64, f64) = (0.5, 0.7);
+/// A frame without a face in the camera box still shows the box if this much of its border is
+/// there.
+const BORDER_STAYS: f64 = 0.5;
+/// Frames whose small gray copies differ by less than this, on average, show the same scene.
+const SAME_SCENE: f64 = 18.0;
+/// Each frame is compared at this size.
+const THUMB: (usize, usize) = (32, 18);
 
 /// A rectangle in pixels of the analysed frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +135,30 @@ text_enum! {
     }
 }
 
+impl Layout {
+    pub const ALL: &[Layout] = &[
+        Layout::FaceScreen,
+        Layout::Screen,
+        Layout::Face,
+        Layout::Game,
+    ];
+}
+
+text_enum! {
+    pub enum Scene {
+        Camera => "camera",
+        /// The screen or a game, with the camera in a box over it.
+        Overlay => "overlay",
+        Screen => "screen",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SceneAt {
+    pub at: f64,
+    pub scene: Scene,
+}
+
 text_enum! {
     pub enum CamKind {
         /// A camera box over the screen.
@@ -156,22 +200,42 @@ pub struct Framing {
     pub samples: usize,
     /// Moments with any face in them.
     pub faces_seen: usize,
+    /// For a short: what each of its sampled moments showed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scenes: Vec<SceneAt>,
 }
 
 impl Framing {
     /// The layouts this stream can be cut in: a camera filling the picture is all there is,
     /// and without a camera there is only the screen. The round camera is for games.
+    /// A camera box too small to fill the short alone is only shown small.
     pub fn layouts(&self, profile: Profile) -> Vec<Layout> {
         match self.cam {
             None => vec![Layout::Screen],
             Some(cam) if cam.kind == CamKind::Full => vec![Layout::Face],
-            Some(_) => {
-                let mut layouts = vec![Layout::FaceScreen, Layout::Face, Layout::Screen];
+            Some(cam) => {
+                let mut layouts = vec![Layout::FaceScreen];
+                if self.face_alone(&cam, profile) {
+                    layouts.push(Layout::Face);
+                }
+                layouts.push(Layout::Screen);
                 if profile == Profile::Gaming {
                     layouts.push(Layout::Game);
                 }
                 layouts
             }
+        }
+    }
+
+    fn face_alone(&self, cam: &Cam, profile: Profile) -> bool {
+        f64::from(cam.crop.h) >= profile.spec().face_alone_h * f64::from(self.video.height)
+    }
+
+    pub fn scene(&self) -> Scene {
+        match self.cam {
+            None => Scene::Screen,
+            Some(cam) if cam.kind == CamKind::Full => Scene::Camera,
+            Some(_) => Scene::Overlay,
         }
     }
 
@@ -201,6 +265,25 @@ pub struct Rgb {
 }
 
 impl Rgb {
+    pub fn gray(&self) -> Gray {
+        let data = self
+            .data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| {
+                let luma =
+                    0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]);
+                luma.round() as u8
+            })
+            .collect();
+        Gray {
+            width: self.width,
+            height: self.height,
+            data,
+        }
+    }
+
     /// `rect` of this picture, scaled to `width x height`.
     pub fn crop_resized(&self, rect: Rect, width: usize, height: usize) -> Rgb {
         let mut data = vec![0u8; width * height * 3];
@@ -276,6 +359,7 @@ pub fn detect(
         confidence: 1.0,
         samples: samples.len(),
         faces_seen: found.iter().filter(|f| !f.is_empty()).count(),
+        scenes: Vec::new(),
     };
     if samples.is_empty() {
         framing.confidence = 0.0;
@@ -308,12 +392,7 @@ pub fn detect(
     let Some((rect, face)) = consensus(&candidates) else {
         return Ok(framing);
     };
-    let inset = Rect {
-        x: rect.x + (rect.w as f64 * INSET).round() as usize,
-        y: rect.y + (rect.h as f64 * INSET).round() as usize,
-        w: rect.w - 2 * (rect.w as f64 * INSET).round() as usize,
-        h: rect.h - 2 * (rect.h as f64 * INSET).round() as usize,
-    };
+    let inset = inset(rect);
     let mut agree = 0;
     for sample in samples {
         let crop = sample.color.crop_resized(inset, CHECK_SIZE.0, CHECK_SIZE.1);
@@ -347,16 +426,286 @@ pub fn detect(
     Ok(framing)
 }
 
-/// Whether frames of one short show a camera filling the picture: a big face in most of them.
-pub fn full_cam_in(frames: &[Rgb], faces: &mut Faces, video: Video) -> Result<Option<Cam>> {
-    let found: Vec<Vec<Face>> = frames
+pub struct Shot {
+    pub at: f64,
+    pub color: Rgb,
+}
+
+/// A camera box is found from the lines around the face that stay put while the rest of the
+/// picture changes. `stream` is the fallback when the short's own frames do not tell.
+pub fn detect_short(
+    shots: &[Shot],
+    faces: &mut Faces,
+    video: Video,
+    profile: Profile,
+    stream: &Framing,
+) -> Result<Framing> {
+    let Some(first) = shots.first() else {
+        return Ok(stream.clone());
+    };
+    let scale = f64::from(video.width) / first.color.width as f64;
+    let (width, height) = (first.color.width, first.color.height);
+    let found: Vec<Vec<Face>> = shots
         .iter()
-        .map(|frame| faces.detect(frame, FACE_SCORE))
+        .map(|shot| faces.detect(&shot.color, SHORT_FACE_SCORE))
         .collect::<Result<_>>()?;
-    let scale = frames
-        .first()
-        .map_or(1.0, |f| f64::from(video.width) / f.width as f64);
-    Ok(full_cam(&found, scale, video).map(|(cam, _)| cam))
+    let grays: Vec<Gray> = shots.iter().map(|shot| shot.color.gray()).collect();
+    let thumbs: Vec<Rgb> = shots
+        .iter()
+        .map(|shot| {
+            let all = Rect {
+                x: 0,
+                y: 0,
+                w: width,
+                h: height,
+            };
+            shot.color.crop_resized(all, THUMB.0, THUMB.1)
+        })
+        .collect();
+
+    let min_big = FULL_CAM_FACE * f64::from(video.height) / scale;
+    let big: Vec<Option<Face>> = found
+        .iter()
+        .map(|faces| {
+            faces
+                .iter()
+                .filter(|f| f64::from(f.h) >= min_big && f.score >= BIG_FACE_SCORE)
+                .max_by(|a, b| a.h.total_cmp(&b.h))
+                .copied()
+        })
+        .collect();
+    let small: Vec<Option<Face>> = found
+        .iter()
+        .map(|faces| faces.iter().find(|f| f64::from(f.h) < min_big).copied())
+        .collect();
+    let mut scenes: Vec<Option<Scene>> = big.iter().map(|b| b.map(|_| Scene::Camera)).collect();
+    let mut cam_box: Option<Rect> = None;
+    let mut placed: Vec<usize> = Vec::new();
+    let max = (
+        (width as f64 * MAX_BOX.0) as usize,
+        (height as f64 * MAX_BOX.1) as usize,
+    );
+    for group in same_place(&small).into_iter().take(PLACES) {
+        let frames: Vec<Gray> = group.iter().map(|&i| grays[i].clone()).collect();
+        let face = median_face(
+            group.iter().filter_map(|&i| small[i]).collect(),
+            width,
+            height,
+        );
+        let known = stream_box(stream, face, scale);
+        let lines = Lines::new(&frames);
+        let found = lines
+            .as_ref()
+            .and_then(|lines| lines.frame_around(face, max))
+            .map(|found| found.rect);
+        // The stream's box, found from how the camera moves, is surely part of the camera:
+        // when its own border shows in these frames it is kept, and a border found here that
+        // leaves much of it out is some other line.
+        let known_holds = known
+            .zip(lines.as_ref())
+            .and_then(|(known, lines)| lines.score(known))
+            .is_some_and(|score| score >= boxes::LINE);
+        cam_box = match (found, known) {
+            (_, Some(known)) if known_holds => Some(known),
+            (Some(found), Some(known)) if covers(found, known) < COVERS => Some(known),
+            (found, known) => found.or(known),
+        };
+        if cam_box.is_some() {
+            placed = group;
+            break;
+        }
+    }
+    if let Some(rect) = cam_box {
+        // A camera box with a face in it is never a camera filling the picture, whatever else
+        // looks like a big face.
+        for &i in &placed {
+            scenes[i] = Some(Scene::Overlay);
+        }
+        for (i, scene) in scenes.iter_mut().enumerate() {
+            if placed.contains(&i) {
+                continue;
+            }
+            let border = Lines::new(std::slice::from_ref(&grays[i]))
+                .and_then(|lines| lines.score(rect))
+                .unwrap_or(0.0);
+            if border >= BORDER_STAYS {
+                *scene = Some(Scene::Overlay);
+            }
+        }
+    }
+    let cameras: Vec<usize> = (0..shots.len())
+        .filter(|&i| scenes[i] == Some(Scene::Camera))
+        .collect();
+    for i in 0..shots.len() {
+        if scenes[i].is_none()
+            && cameras
+                .iter()
+                .any(|&c| difference(&thumbs[i], &thumbs[c]) < SAME_SCENE)
+        {
+            scenes[i] = Some(Scene::Camera);
+        }
+    }
+    let scenes: Vec<SceneAt> = shots
+        .iter()
+        .zip(scenes)
+        .map(|(shot, scene)| SceneAt {
+            at: shot.at,
+            scene: scene.unwrap_or(Scene::Screen),
+        })
+        .collect();
+    let count = |kind: Scene| scenes.iter().filter(|s| s.scene == kind).count();
+    let scene = [Scene::Overlay, Scene::Camera, Scene::Screen]
+        .into_iter()
+        .max_by_key(|&kind| (count(kind), kind != Scene::Screen, kind == Scene::Overlay))
+        .expect("three scenes");
+
+    let mut framing = Framing {
+        version: VERSION,
+        video,
+        layout: Layout::Screen,
+        cam: None,
+        screen: screen_box(video, None),
+        confidence: count(scene) as f64 / shots.len() as f64,
+        samples: shots.len(),
+        faces_seen: found.iter().filter(|f| !f.is_empty()).count(),
+        scenes,
+    };
+    let to_video = |r: Rect| {
+        CropBox::fit(
+            r.x as f64 * scale,
+            r.y as f64 * scale,
+            r.w as f64 * scale,
+            r.h as f64 * scale,
+            video.width,
+            video.height,
+        )
+    };
+    match (scene, cam_box) {
+        (Scene::Camera, _) => {
+            let found: Vec<Vec<Face>> = big.iter().map(|b| b.iter().copied().collect()).collect();
+            if let Some((cam, _)) = full_cam(&found, scale, video) {
+                framing.layout = Layout::Face;
+                framing.cam = Some(cam);
+            }
+        }
+        (Scene::Overlay, Some(rect)) => {
+            let face = median_face(
+                placed.iter().filter_map(|&i| small[i]).collect(),
+                width,
+                height,
+            );
+            let cam = Cam {
+                kind: CamKind::Overlay,
+                crop: to_video(inset(rect)),
+                face: to_video(face),
+            };
+            framing.layout = if profile == Profile::Gaming {
+                Layout::Game
+            } else {
+                Layout::FaceScreen
+            };
+            framing.cam = Some(cam);
+            framing.screen = screen_box(video, Some(&cam));
+        }
+        _ => {}
+    }
+    Ok(framing)
+}
+
+/// The shots grouped by where their face is, most shots first: the same person in the same
+/// place, or a face in a game or an emote in chat now and then.
+fn same_place(faces: &[Option<Face>]) -> Vec<Vec<usize>> {
+    let near = |a: &Face, b: &Face| {
+        let ((ax, ay), (bx, by)) = (a.center(), b.center());
+        let reach = a.w.max(b.w) * SAME_PLACE;
+        (ax - bx).abs() <= reach && (ay - by).abs() <= reach
+    };
+    let mut groups: Vec<Vec<usize>> = faces
+        .iter()
+        .flatten()
+        .map(|face| {
+            faces
+                .iter()
+                .enumerate()
+                .filter(|(_, other)| other.is_some_and(|other| near(face, &other)))
+                .map(|(i, _)| i)
+                .collect()
+        })
+        .collect();
+    groups.sort_by_key(|group: &Vec<usize>| std::cmp::Reverse(group.len()));
+    groups.dedup();
+    groups
+}
+
+fn median_face(faces: Vec<Face>, width: usize, height: usize) -> Rect {
+    let median = |mut values: Vec<f32>| {
+        values.sort_by(f32::total_cmp);
+        values.get(values.len() / 2).copied().unwrap_or(0.0)
+    };
+    let face = Face {
+        x: median(faces.iter().map(|f| f.x).collect()),
+        y: median(faces.iter().map(|f| f.y).collect()),
+        w: median(faces.iter().map(|f| f.w).collect()),
+        h: median(faces.iter().map(|f| f.h).collect()),
+        score: 1.0,
+    };
+    face_rect(&face, width, height)
+}
+
+/// The stream's camera box, in pixels looked at, if the face is in it.
+fn stream_box(stream: &Framing, face: Rect, scale: f64) -> Option<Rect> {
+    let cam = stream.cam.filter(|cam| cam.kind == CamKind::Overlay)?;
+    let rect = Rect {
+        x: (f64::from(cam.crop.x) / scale).round() as usize,
+        y: (f64::from(cam.crop.y) / scale).round() as usize,
+        w: (f64::from(cam.crop.w) / scale).round() as usize,
+        h: (f64::from(cam.crop.h) / scale).round() as usize,
+    };
+    let (cx, cy) = (face.x + face.w / 2, face.y + face.h / 2);
+    let inside = (rect.x..rect.x + rect.w).contains(&cx) && (rect.y..rect.y + rect.h).contains(&cy);
+    // Its stored crop is already cut in; growing it back keeps it the same once cut again.
+    inside.then(|| outset(rect))
+}
+
+/// The share of `b` that `a` covers.
+fn covers(a: Rect, b: Rect) -> f64 {
+    let w = (a.x + a.w).min(b.x + b.w).saturating_sub(a.x.max(b.x));
+    let h = (a.y + a.h).min(b.y + b.h).saturating_sub(a.y.max(b.y));
+    (w * h) as f64 / (b.w * b.h).max(1) as f64
+}
+
+/// The camera box cut in a little each side, so a slightly loose box shows no frame.
+fn inset(rect: Rect) -> Rect {
+    let dx = (rect.w as f64 * INSET).round() as usize;
+    let dy = (rect.h as f64 * INSET).round() as usize;
+    Rect {
+        x: rect.x + dx,
+        y: rect.y + dy,
+        w: rect.w - 2 * dx,
+        h: rect.h - 2 * dy,
+    }
+}
+
+fn outset(rect: Rect) -> Rect {
+    let grow = |v: usize| (v as f64 * INSET / (1.0 - 2.0 * INSET)).round() as usize;
+    let (dx, dy) = (grow(rect.w), grow(rect.h));
+    Rect {
+        x: rect.x.saturating_sub(dx),
+        y: rect.y.saturating_sub(dy),
+        w: rect.w + 2 * dx,
+        h: rect.h + 2 * dy,
+    }
+}
+
+/// Mean difference of two pictures of the same size, per channel value.
+fn difference(a: &Rgb, b: &Rgb) -> f64 {
+    let total: u64 = a
+        .data
+        .iter()
+        .zip(&b.data)
+        .map(|(x, y)| u64::from(x.abs_diff(*y)))
+        .sum();
+    total as f64 / a.data.len().max(1) as f64
 }
 
 /// A camera filling the picture, if more than half the moments show a big face, or every
@@ -574,6 +923,36 @@ mod tests {
     }
 
     #[test]
+    fn faces_are_grouped_by_place() {
+        let at = |x: f32| Some(face(x, 100.0, 20.0, 25.0));
+        let groups = same_place(&[at(500.0), None, at(510.0), at(100.0), at(505.0)]);
+        assert_eq!(groups[0], [0, 2, 4]);
+        assert_eq!(groups[1], [3]);
+        assert_eq!(groups.len(), 2);
+        assert!(same_place(&[None, None]).is_empty());
+    }
+
+    #[test]
+    fn a_box_from_a_short_must_hold_the_streams_box() {
+        let stream = Rect {
+            x: 100,
+            y: 20,
+            w: 80,
+            h: 45,
+        };
+        let bigger = Rect {
+            x: 90,
+            y: 10,
+            w: 120,
+            h: 70,
+        };
+        assert_eq!(covers(bigger, stream), 1.0);
+        let lower = Rect { y: 50, ..bigger };
+        assert!(covers(lower, stream) < COVERS);
+        assert!(outset(inset(bigger)).w.abs_diff(bigger.w) <= 2);
+    }
+
+    #[test]
     fn the_box_most_moments_agree_on_wins() {
         let cam = Rect {
             x: 750,
@@ -671,6 +1050,7 @@ mod tests {
             confidence: 1.0,
             samples: 12,
             faces_seen: 12,
+            scenes: Vec::new(),
         };
         let found = framing(Layout::FaceScreen, Some(overlay));
         assert_eq!(
@@ -679,13 +1059,31 @@ mod tests {
         );
         assert_eq!(
             found.layouts(Profile::Gaming),
-            [
-                Layout::FaceScreen,
-                Layout::Face,
-                Layout::Screen,
-                Layout::Game
-            ]
+            [Layout::FaceScreen, Layout::Screen, Layout::Game],
+            "a 220 px camera would be a blur filling a gaming short"
         );
+        let big = framing(
+            Layout::FaceScreen,
+            Some(Cam {
+                crop: CropBox {
+                    h: 400,
+                    ..overlay.crop
+                },
+                ..overlay
+            }),
+        );
+        assert!(big.layouts(Profile::Gaming).contains(&Layout::Face));
+        let tiny = framing(
+            Layout::FaceScreen,
+            Some(Cam {
+                crop: CropBox {
+                    h: 108,
+                    ..overlay.crop
+                },
+                ..overlay
+            }),
+        );
+        assert!(!tiny.layouts(Profile::Software).contains(&Layout::Face));
         assert_eq!(found.default_layout(Profile::Software), Layout::FaceScreen);
         assert_eq!(found.default_layout(Profile::Gaming), Layout::Game);
 
@@ -730,6 +1128,7 @@ mod tests {
             confidence: 0.75,
             samples: 12,
             faces_seen: 10,
+            scenes: Vec::new(),
         };
         framing.write(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

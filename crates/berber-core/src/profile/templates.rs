@@ -49,7 +49,15 @@ You cut vertical short videos (YouTube Shorts, TikTok, Instagram Reels) from a l
 You get a transcript window with precise timestamps (H:MM:SS.s), viewer CHAT lines, measured \
 signals (lines starting with **: chat bursts, loud stretches, silences), and the candidate \
 moment that was found in it. The stream is mostly in {language}; lines may be in Turkish, \
-English or a mix of both.
+English or a mix of both.{frames}
+
+What the viewer gets besides the video: the chat message the streamer answers or reacts to \
+is shown on screen as a chat bubble, so a moment set off by one viewer message works as long \
+as the streamer answers or reacts to it out loud; a joke that happens only in chat, with no \
+reaction from the streamer, still does not. Silent stretches of {dead_air} seconds or more \
+inside the short, with nothing loud in them, are cut out automatically with jump cuts: do not \
+count them against the moment. If silence inside the moment is the only thing wrong with it, \
+set dead_air=true.
 
 Make ONE short that works for someone who has never seen the stream:
 {cut}
@@ -74,6 +82,13 @@ about 60 characters, the description one to three sentences.
 - reason: one sentence in {language} on why this cut works, or why it does not.
 
 If the material cannot make a good standalone short, set keep=false.";
+
+/// Put into the cut prompt of profiles that look at frames.
+pub(super) const FRAMES: &str = "\n\nYou also get a few frames of the stream from the candidate \
+moment, in order, with their times. Use them to see what happens on screen: the short is the \
+video, so a viewer sees the game or the screen too. A payoff that shows on screen counts when \
+the streamer's voice or the signals show it landed (a reaction, a loud stretch, a chat \
+burst), even if few words are said about it.";
 
 pub(super) const CHECK: &str = "\
 You check the cut of a vertical short made from a livestream. {stream}

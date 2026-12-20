@@ -2,9 +2,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::ask::{self, Connect, Spend};
-use super::framing::jpeg_frame;
+use super::framing::{ShortFramings, jpeg_frame};
 use super::{Stage, StageContext};
-use crate::framing::{Cam, Framing, Layout, Video};
+use crate::framing::{Cam, Framing, Layout, Scene, Video};
 use crate::llm::{Effort, Image, Llm, Request, Structured, schema_for};
 use crate::moments::cut::{self, Ranges};
 use crate::moments::parts::{self, Parts};
@@ -22,7 +22,8 @@ const FRAME_WIDTH: u32 = 768;
 const SAID_WORDS: usize = 250;
 
 /// Chooses each short's layout with a quick look at three of its frames, among the layouts
-/// the stream's framing allows. Asked apart from cutting, with the cheaper model, so neither
+/// what the short shows allows: a camera filling the picture is all there is, a small camera
+/// box is only shown small. Asked apart from cutting, with the cheaper model, so neither
 /// answer is paid for again when only the other changes. Kept in `layout.parts`.
 pub struct Layouts {
     connect: Connect,
@@ -65,13 +66,14 @@ struct Recipe<'a> {
     model: LlmModel,
     prompts: String,
     language: &'a str,
-    layouts: &'a [Layout],
-    cam: Option<Cam>,
     transcript: &'a str,
 }
 
 struct Question {
     short: usize,
+    system: String,
+    layouts: Vec<Layout>,
+    fallback: Layout,
     context: String,
     frames: Vec<Image>,
 }
@@ -89,22 +91,20 @@ impl Stage for Layouts {
         if !framing_path.is_file() {
             return Err(Error::MissingFile(framing_path));
         }
-        let framing = Framing::read(&framing_path)?;
+        let mut framings = ShortFramings::open(ctx, Framing::read(&framing_path)?)?;
         let shorts: Vec<Short> = ctx
             .store()
             .shorts(id)?
             .into_iter()
             .filter(|s| matches!(s.status, ShortStatus::Pending | ShortStatus::Approved))
             .collect();
-        let layouts = framing.layouts(settings.profile);
-        if let [only] = layouts[..] {
-            for short in &shorts {
-                ctx.store().set_short_layout(short.id, only, None)?;
-            }
-            return ctx.progress(1.0, Some(Message::OnlyLayout { layout: only }));
-        }
         if shorts.is_empty() {
             return ctx.progress(1.0, None);
+        }
+        let mut seen = Vec::with_capacity(shorts.len());
+        for short in &shorts {
+            ctx.check_cancelled()?;
+            seen.push(framings.get(ctx, &short.ranges)?);
         }
 
         let segments = transcript::read(&paths.transcript_path(id)).unwrap_or_default();
@@ -112,29 +112,42 @@ impl Stage for Layouts {
         let language = moments::stream_language(meta.as_ref(), &settings);
         let words = moments::words(&segments);
         let spec = settings.profile.spec();
-        let system = spec.layout_system(&language, &layouts);
         let model = settings.llm_find_model;
         let recipe = Recipe {
             profile: settings.profile,
             model,
             prompts: parts::fingerprint(&[
-                &system,
+                &spec.layout_system(&language, Layout::ALL),
                 LAYOUT_INSTRUCTION,
                 &schema_for::<LayoutPick>().to_string(),
             ]),
             language: &language,
-            layouts: &layouts,
-            cam: framing.cam,
             transcript: meta.as_ref().map_or("", |m| m.created_at.as_str()),
         };
         let parts = Parts::open(&paths.layout_parts_dir(id), &recipe)?;
-        let key = |ranges: &Ranges| {
+        let key = |ranges: &Ranges, framing: &Framing| {
             let ranges = serde_json::to_string(ranges).expect("numbers serialize");
-            parts::fingerprint(&[&ranges])
+            let framing = serde_json::to_string(framing).expect("numbers serialize");
+            parts::fingerprint(&[&ranges, &framing])
         };
 
-        let mut found: Vec<Option<LayoutPart>> =
-            shorts.iter().map(|s| parts.get(&key(&s.ranges))).collect();
+        let mut found: Vec<Option<LayoutPart>> = Vec::with_capacity(shorts.len());
+        let mut only: Vec<(Layout, usize)> = Vec::new();
+        for (short, framing) in shorts.iter().zip(&seen) {
+            match framing.layouts(settings.profile)[..] {
+                [layout] => {
+                    ctx.store().set_short_layout(short.id, layout, None)?;
+                    count(&mut only, layout);
+                    found.push(Some(LayoutPart {
+                        ranges: short.ranges.clone(),
+                        layout: None,
+                        reason: None,
+                        spend: Spend::default(),
+                    }));
+                }
+                _ => found.push(parts.get(&key(&short.ranges, framing))),
+            }
+        }
         let todo: Vec<usize> = (0..shorts.len()).filter(|&i| found[i].is_none()).collect();
         if !todo.is_empty() {
             let video = paths.video_path(ctx.stream());
@@ -142,6 +155,7 @@ impl Stage for Layouts {
             for (k, &index) in todo.iter().enumerate() {
                 ctx.check_cancelled()?;
                 let short = &shorts[index];
+                let framing = &seen[index];
                 let stitch = Stitch::new(&short.ranges);
                 let mut frames = Vec::new();
                 for share in FRAMES_AT {
@@ -152,9 +166,13 @@ impl Stage for Layouts {
                         frames.push(image);
                     }
                 }
+                let layouts = framing.layouts(settings.profile);
                 questions.push(Question {
                     short: index,
-                    context: context(short, &words, &framing),
+                    system: spec.layout_system(&language, &layouts),
+                    layouts,
+                    fallback: framing.default_layout(settings.profile),
+                    context: context(short, &words, framing),
                     frames,
                 });
                 let message = Message::ShortsLookedAt {
@@ -164,18 +182,14 @@ impl Stage for Layouts {
                 ctx.progress(0.3 * (k + 1) as f64 / todo.len() as f64, Some(message))?;
             }
             let llm = (self.connect)(&settings, model)?.with_cancel(ctx.cancel_flag());
-            let fallback = framing.default_layout(settings.profile);
             let mut asked = 0;
             ask::in_parallel(
                 ctx,
                 &questions,
-                |question| {
-                    let short = &shorts[question.short];
-                    choose(&llm, &system, question, &short.ranges, &layouts, fallback)
-                },
+                |question| choose(&llm, question, &shorts[question.short].ranges),
                 |ctx, at, part| {
                     let index = questions[at].short;
-                    parts.save(&key(&part.ranges), &part)?;
+                    parts.save(&key(&part.ranges, &seen[index]), &part)?;
                     found[index] = Some(part);
                     asked += 1;
                     let message = Message::LayoutsChosen {
@@ -191,24 +205,27 @@ impl Stage for Layouts {
         }
 
         let mut spend = Spend::default();
-        let mut counts: Vec<(Layout, usize)> = Vec::new();
+        let mut counts = only;
         for (short, part) in shorts.iter().zip(&found) {
             let Some(part) = part else { continue };
             spend.add(part.spend);
             let Some(layout) = part.layout else { continue };
             ctx.store()
                 .set_short_layout(short.id, layout, part.reason.as_deref())?;
-            match counts.iter_mut().find(|(l, _)| *l == layout) {
-                Some((_, n)) => *n += 1,
-                None => counts.push((layout, 1)),
-            }
+            count(&mut counts, layout);
         }
         ask::record_usage(&paths.usage_path(id), self.name(), spend)?;
         ctx.progress(1.0, Some(Message::LayoutsCounted { counts, spend }))
     }
 }
 
-/// The answer when the stream allows it, otherwise `fallback`.
+fn count(counts: &mut Vec<(Layout, usize)>, layout: Layout) {
+    match counts.iter_mut().find(|(l, _)| *l == layout) {
+        Some((_, n)) => *n += 1,
+        None => counts.push((layout, 1)),
+    }
+}
+
 fn constrained(answer: Layout, layouts: &[Layout], fallback: Layout) -> Layout {
     if layouts.contains(&answer) {
         answer
@@ -217,21 +234,14 @@ fn constrained(answer: Layout, layouts: &[Layout], fallback: Layout) -> Layout {
     }
 }
 
-fn choose(
-    llm: &Llm,
-    system: &str,
-    question: &Question,
-    ranges: &Ranges,
-    layouts: &[Layout],
-    fallback: Layout,
-) -> Result<LayoutPart> {
+fn choose(llm: &Llm, question: &Question, ranges: &Ranges) -> Result<LayoutPart> {
     let mut part = LayoutPart {
         ranges: ranges.clone(),
         layout: None,
         reason: None,
         spend: Spend::default(),
     };
-    let mut request = Request::<LayoutPick>::new(system, LAYOUT_INSTRUCTION)
+    let mut request = Request::<LayoutPick>::new(&question.system, LAYOUT_INSTRUCTION)
         .context(question.context.clone())
         .effort(Effort::Low)
         .max_tokens(2_000);
@@ -242,12 +252,15 @@ fn choose(
         return Ok(part);
     };
     part.spend = Spend::of(&answer);
-    part.layout = Some(constrained(answer.value.layout, layouts, fallback));
+    part.layout = Some(constrained(
+        answer.value.layout,
+        &question.layouts,
+        question.fallback,
+    ));
     part.reason = Some(answer.value.reason.trim().to_string());
     Ok(part)
 }
 
-/// The short's title, where the camera is, and what is said.
 fn context(short: &Short, words: &[Word], framing: &Framing) -> String {
     let said: Vec<&str> = words
         .iter()
@@ -260,16 +273,32 @@ fn context(short: &Short, words: &[Word], framing: &Framing) -> String {
         .take(SAID_WORDS)
         .map(|w| w.text.as_str())
         .collect();
-    let camera = match framing.cam {
-        Some(cam) => describe_cam(&cam, framing.video),
-        None => "none found".into(),
-    };
     format!(
-        "SHORT: {}\nLENGTH: {:.0} s\nCAMERA: {camera}\n\nWHAT THE STREAMER SAYS:\n{}",
+        "SHORT: {}\nLENGTH: {:.0} s\nSCENE: {}\n\nWHAT THE STREAMER SAYS:\n{}",
         short.title.as_deref().unwrap_or(""),
         cut::duration(&short.ranges),
+        describe_scene(framing),
         said.join(" ")
     )
+}
+
+fn describe_scene(framing: &Framing) -> String {
+    let scene = framing.scene();
+    let what = match (scene, framing.cam) {
+        (Scene::Overlay, Some(cam)) => format!(
+            "the screen, with the streamer's camera in {}",
+            describe_cam(&cam, framing.video)
+        ),
+        (Scene::Camera, _) => "the streamer's camera filling the picture".to_string(),
+        _ => "only the screen; no camera".to_string(),
+    };
+    let total = framing.scenes.len();
+    let agree = framing.scenes.iter().filter(|s| s.scene == scene).count();
+    if total > 0 && agree < total {
+        format!("{what} (in {agree} of {total} moments looked at)")
+    } else {
+        what
+    }
 }
 
 fn describe_cam(cam: &Cam, video: Video) -> String {
@@ -306,6 +335,7 @@ mod tests {
     use super::*;
     use crate::framing::{CamKind, CropBox, VERSION};
     use crate::llm::{Prompt, Provider, Reply, Usage};
+    use crate::pipeline::framing::keep_short_framing;
     use crate::pipeline::{Cancel, Env, Pipeline};
     use crate::settings::{Llm as LlmKind, Settings};
     use crate::store::NewShort;
@@ -378,7 +408,8 @@ mod tests {
             cam,
             confidence: 1.0,
             samples: 12,
-            faces_seen: 12,
+            faces_seen: if cam.is_some() { 12 } else { 0 },
+            scenes: Vec::new(),
         }
     }
 
@@ -393,12 +424,13 @@ mod tests {
         );
         assert!(
             text.contains(
-                "CAMERA: the box from (240, 10) to (304, 46) of the 320x180 picture, top right"
+                "SCENE: the screen, with the streamer's camera in the box from (240, 10) to \
+                 (304, 46) of the 320x180 picture, top right"
             ),
             "{text}"
         );
         assert!(text.ends_with("Şimdi bakalım Tamam"), "{text}");
-        assert!(context(&short, &words, &framing(None)).contains("CAMERA: none found"));
+        assert!(context(&short, &words, &framing(None)).contains("SCENE: only the screen"));
     }
 
     type Calls = Arc<Mutex<Vec<(LlmModel, String, usize)>>>;
@@ -491,11 +523,36 @@ mod tests {
         store
             .sync_shorts(
                 id,
-                &[new(vec![(0.5, 2.5)], "talk"), new(vec![(3.0, 5.5)], "code")],
+                &[
+                    new(vec![(0.5, 2.5)], "talk"),
+                    new(vec![(3.0, 5.5)], "code"),
+                    new(vec![(1.0, 4.0)], "cam"),
+                ],
             )
             .unwrap();
         paths.stream_dir(id).unwrap();
-        framing(Some(cam())).write(&paths.framing_path(id)).unwrap();
+        let stream = framing(Some(cam()));
+        stream.write(&paths.framing_path(id)).unwrap();
+        let full = Framing {
+            layout: Layout::Face,
+            cam: Some(Cam {
+                kind: CamKind::Full,
+                ..cam()
+            }),
+            ..stream.clone()
+        };
+        // What each short's frames show, as the framing stage keeps it: the third short is
+        // all camera.
+        let seen = |profile: Profile| {
+            let dir = paths.framing_parts_dir(id);
+            let keep = |ranges: Ranges, found: &Framing| {
+                keep_short_framing(&dir, profile, &stream, &ranges, found);
+            };
+            keep(vec![(0.5, 2.5)], &stream);
+            keep(vec![(3.0, 5.5)], &stream);
+            keep(vec![(1.0, 4.0)], &full);
+        };
+        seen(Profile::Software);
 
         let calls: Calls = Arc::default();
         let connect: Connect = {
@@ -525,8 +582,12 @@ mod tests {
         };
         assert_eq!(
             layouts(&store),
-            [Some(Layout::Face), Some(Layout::FaceScreen)],
-            "a game layout is not offered outside gaming"
+            [
+                Some(Layout::Face),
+                Some(Layout::FaceScreen),
+                Some(Layout::Face)
+            ],
+            "a game layout is not offered outside gaming; a full camera is not asked about"
         );
         let shorts = store.shorts(id).unwrap();
         assert_eq!(
@@ -549,14 +610,19 @@ mod tests {
         assert!(calls.lock().unwrap().is_empty(), "answers are kept");
 
         settings.profile = Profile::Gaming;
+        seen(Profile::Gaming);
         run(&settings);
         assert_eq!(calls.lock().unwrap().len(), 2, "another profile asks again");
-        assert_eq!(layouts(&store), [Some(Layout::Face), Some(Layout::Game)]);
+        assert_eq!(
+            layouts(&store),
+            [Some(Layout::Game), Some(Layout::Game), Some(Layout::Face)],
+            "a camera box this small never fills a gaming short alone"
+        );
 
         calls.lock().unwrap().clear();
         framing(None).write(&paths.framing_path(id)).unwrap();
         run(&settings);
         assert!(calls.lock().unwrap().is_empty(), "nothing to choose from");
-        assert_eq!(layouts(&store), [Some(Layout::Screen); 2]);
+        assert_eq!(layouts(&store), [Some(Layout::Screen); 3]);
     }
 }

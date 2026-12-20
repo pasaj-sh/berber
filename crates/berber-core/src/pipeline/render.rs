@@ -4,9 +4,9 @@ use std::process::Command;
 use std::time::Instant;
 
 use super::audio::parse_out_time;
-use super::framing::{Probe, color_frame, gray_frames, load_faces, probe};
+use super::framing::{Probe, ShortFramings, gray_frames, probe, stream_framing};
 use super::{REPORT_EVERY, Stage, StageContext};
-use crate::framing::{self, Activity, Faces, Framing, Layout, Video};
+use crate::framing::{self, Activity, Layout, Video};
 use crate::platform::require_file;
 use crate::render::captions::Stitch;
 use crate::render::edit::Seen;
@@ -40,7 +40,6 @@ pub struct Render {
 /// What a render run keeps between shorts.
 #[derive(Default)]
 struct Kit {
-    faces: Option<Faces>,
     segments: Option<Vec<Segment>>,
     encoder: Option<&'static Encoder>,
     fonts: Option<PathBuf>,
@@ -66,7 +65,8 @@ impl Stage for Render {
         if shorts.is_empty() {
             return ctx.progress(1.0, None);
         }
-        let framing = Framing::read(&ctx.paths().framing_path(id))?;
+        let stream = stream_framing(ctx)?;
+        let mut framings = ShortFramings::open(ctx, stream)?;
         let mut kit = Kit::default();
         let n = shorts.len() as f64;
         for (k, short) in shorts.iter().enumerate() {
@@ -79,7 +79,7 @@ impl Stage for Render {
                 {
                     short.ranges = old.ranges;
                 }
-                let edit = generate(ctx, &mut kit, &short, &framing)?;
+                let edit = generate(ctx, &mut kit, &short, &mut framings)?;
                 edit.write(&edit_path)?;
             }
             if self.edits_only {
@@ -126,14 +126,16 @@ fn segments<'k>(ctx: &StageContext, kit: &'k mut Kit) -> &'k [Segment] {
     })
 }
 
-fn generate(ctx: &StageContext, kit: &mut Kit, short: &Short, found: &Framing) -> Result<Edit> {
+fn generate(
+    ctx: &StageContext,
+    kit: &mut Kit,
+    short: &Short,
+    framings: &mut ShortFramings,
+) -> Result<Edit> {
     let source = std::path::absolute(ctx.paths().video_path(ctx.stream()))
         .map_err(Error::io(ctx.stream_dir()))?;
-    let full_cam = match found.cam {
-        Some(_) => full_cam(ctx, kit, short, &source, found.video)?,
-        None => None,
-    };
-    let layout = edit::layout(short, found, full_cam.is_some(), ctx.settings().profile);
+    let found = framings.get(ctx, &short.ranges)?;
+    let layout = edit::layout(short, &found, ctx.settings().profile);
     let activity = match layout {
         Layout::Face => None,
         _ => activity(ctx, short, &source, found.video)?,
@@ -142,8 +144,8 @@ fn generate(ctx: &StageContext, kit: &mut Kit, short: &Short, found: &Framing) -
     Ok(edit::generate(
         short,
         &source,
-        found,
-        &Seen { full_cam, activity },
+        &found,
+        &Seen { activity },
         &segments,
         ctx.settings(),
     ))
@@ -169,30 +171,6 @@ fn activity(
         bursts.push(gray_frames(ctx, source, at, ACTIVITY_BURST, size)?);
     }
     Ok(Activity::measure(&bursts, video.width))
-}
-
-/// Whether this short's own moments show the camera filling the picture, which streams
-/// switch to now and then.
-fn full_cam(
-    ctx: &StageContext,
-    kit: &mut Kit,
-    short: &Short,
-    source: &Path,
-    video: Video,
-) -> Result<Option<framing::Cam>> {
-    let stitch = Stitch::new(&short.ranges);
-    let mut frames = Vec::new();
-    for share in [0.2, 0.5, 0.8] {
-        let Some(at) = stitch.to_source(stitch.duration() * share) else {
-            continue;
-        };
-        frames.push(color_frame(ctx, source, at, video)?);
-    }
-    if kit.faces.is_none() {
-        kit.faces = Some(load_faces(ctx)?);
-    }
-    let faces = kit.faces.as_mut().expect("just loaded");
-    framing::full_cam_in(&frames, faces, video)
 }
 
 /// Renders the edit to the short's `short.mp4`, reporting how far it is, `0.0..=1.0`.
@@ -277,6 +255,7 @@ fn make(
 mod tests {
     use super::*;
     use crate::chat::ChatMessage;
+    use crate::framing::Framing;
     use crate::pipeline::{Cancel, Env, Pipeline};
     use crate::store::NewShort;
     use crate::tools::Platform;
@@ -443,6 +422,7 @@ mod tests {
             confidence: 1.0,
             samples: 12,
             faces_seen: 12,
+            scenes: Vec::new(),
         }
         .write(&paths.framing_path(id))
         .unwrap();
@@ -593,6 +573,7 @@ mod tests {
             confidence: 1.0,
             samples: 12,
             faces_seen: 0,
+            scenes: Vec::new(),
         }
         .write(&paths.framing_path(id))
         .unwrap();

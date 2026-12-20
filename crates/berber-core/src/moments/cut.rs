@@ -157,6 +157,62 @@ pub fn tidy(ranges: &[(f64, f64)], words: &[Word]) -> Ranges {
         .collect()
 }
 
+/// A cut running over `max_s` ends earlier instead: at the last sentence end that fits, if
+/// that keeps at least 80% of it. `None` when nothing fitting is left.
+pub fn fit(ranges: &[(f64, f64)], words: &[Word], max_s: f64) -> Option<Ranges> {
+    let total = duration(ranges);
+    if total <= max_s {
+        return Some(ranges.to_vec());
+    }
+    let (&(start, end), earlier) = ranges.split_last()?;
+    let limit = start + max_s - duration(earlier) - 0.3;
+    let last = words
+        .iter()
+        .filter(|w| w.start >= start && w.end <= limit.min(end))
+        .rfind(|w| ends_sentence(w))?;
+    let mut fitted = earlier.to_vec();
+    fitted.push((start, ((last.end + 0.3) * 100.0).round() / 100.0));
+    (duration(&fitted) >= 0.8 * total).then_some(fitted)
+}
+
+/// Silence inside a short this long, with nothing loud in it, is dead air; a shorter one is
+/// not worth a jump cut (see [`MIN_GAP_S`])...
+pub const DEAD_AIR_S: f64 = MIN_GAP_S;
+/// ...and is cut out, leaving this much of it on each side.
+const DEAD_AIR_KEEP_S: f64 = 0.6;
+
+/// The ranges with their dead air cut out: every stretch of at least [`DEAD_AIR_S`] without a
+/// word and without a `loud` stretch in it. Each cut is a jump cut, so these do not count
+/// against the parts a short may have.
+pub fn without_dead_air(ranges: &[(f64, f64)], words: &[Word], loud: &[(f64, f64)]) -> Ranges {
+    let mut kept = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        let mut from = start;
+        let mut last_end = start;
+        for word in words.iter().filter(|w| w.start >= start && w.end <= end) {
+            if silent(last_end, word.start, loud) {
+                kept.push((from, last_end + DEAD_AIR_KEEP_S));
+                from = word.start - DEAD_AIR_KEEP_S;
+            }
+            last_end = last_end.max(word.end);
+        }
+        if silent(last_end, end, loud) {
+            kept.push((from, last_end + DEAD_AIR_KEEP_S));
+        } else {
+            kept.push((from, end));
+        }
+    }
+    let hundredths = |value: f64| (value * 100.0).round() / 100.0;
+    kept.into_iter()
+        .filter(|(a, b)| b - a > 2.0 * DEAD_AIR_KEEP_S)
+        .map(|(a, b)| (hundredths(a), hundredths(b)))
+        .collect()
+}
+
+fn silent(from: f64, to: f64, loud: &[(f64, f64)]) -> bool {
+    to - from >= DEAD_AIR_S && !loud.iter().any(|&(a, b)| a < to && b > from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +336,49 @@ mod tests {
             .collect();
         let apart = tidy(&[(0.0, 2.0), (60.0, 62.5)], &words);
         assert_eq!(apart.len(), 2, "{apart:?}");
+    }
+
+    #[test]
+    fn a_cut_a_little_too_long_ends_at_an_earlier_sentence() {
+        let words = talk();
+        let ranges = [(99.85, 116.0)];
+        assert_eq!(fit(&ranges, &words, 20.0), Some(ranges.to_vec()));
+        assert_eq!(fit(&ranges, &words, 15.0), Some(vec![(99.85, 114.2)]));
+        assert_eq!(
+            fit(&ranges, &words, 13.0),
+            None,
+            "only 11 s of 16 would fit"
+        );
+        assert_eq!(fit(&ranges, &words, 8.0), None, "too much would go");
+    }
+
+    #[test]
+    fn dead_air_is_cut_out_unless_something_loud_happens() {
+        let mut words = sentence(100.0, "Watch this jump.");
+        words.extend(sentence(112.0, "I made it!"));
+        words.extend(sentence(122.0, "Okay next."));
+        let ranges = [(99.5, 125.0)];
+        assert_eq!(
+            without_dead_air(&ranges, &words, &[]),
+            [(99.5, 102.0), (111.4, 114.0), (121.4, 125.0)]
+        );
+        assert_eq!(
+            without_dead_air(&ranges, &words, &[(105.0, 108.0)]),
+            [(99.5, 114.0), (121.4, 125.0)],
+            "a loud stretch keeps its silence"
+        );
+        let talk = sentence(10.0, "one two three four five six");
+        assert_eq!(without_dead_air(&[(9.8, 13.2)], &talk, &[]), [(9.8, 13.2)]);
+        assert_eq!(
+            without_dead_air(&[(0.0, 22.0)], &talk, &[]),
+            [(9.4, 13.5)],
+            "silence at both ends goes too"
+        );
+        assert_eq!(
+            without_dead_air(&[(9.8, 18.0)], &talk, &[]),
+            [(9.8, 18.0)],
+            "a pause shorter than a jump cut is worth stays"
+        );
     }
 
     #[test]

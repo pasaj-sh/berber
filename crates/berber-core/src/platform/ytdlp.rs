@@ -82,7 +82,26 @@ pub(super) fn download(ctx: &mut StageContext, url: &str) -> Result<()> {
             tool: Tool::YtDlp,
             message: format!("the download did not end up in {}", dir.display()),
         })?;
-    fs::rename(&saved, &target).map_err(Error::io(&target))
+    fs::rename(&saved, &target).map_err(Error::io(&target))?;
+    remove_leftovers(&dir);
+    Ok(())
+}
+
+/// yt-dlp can leave fragments of a finished download behind; once the video is in place they
+/// are only taking space. Failing to remove one is not worth failing the download for.
+fn remove_leftovers(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(DOWNLOAD_STEM)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// At most `max_height`, preferring H.264 + AAC, which ffmpeg can cut without re-encoding.
@@ -469,5 +488,9 @@ mod tests {
         fs::write(dir.path().join("chat.jsonl"), [0; 7]).unwrap();
         assert_eq!(partial_bytes(dir.path()), 120);
         assert_eq!(partial_bytes(&dir.path().join("missing")), 0);
+        fs::write(dir.path().join("source.mp4"), [0; 10]).unwrap();
+        remove_leftovers(dir.path());
+        assert_eq!(partial_bytes(dir.path()), 0);
+        assert!(dir.path().join("source.mp4").is_file(), "the video stays");
     }
 }

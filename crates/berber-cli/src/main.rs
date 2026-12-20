@@ -909,7 +909,9 @@ fn list_shorts(paths: &Paths, id: i64) -> Result<()> {
         }
         bail!("#{id} has no shorts yet; run `berber run {id}`");
     }
-    let censor = Settings::load(&paths.config_path())?.censor;
+    let settings = Settings::load(&paths.config_path())?;
+    let (censor, min_score) = (settings.censor, f64::from(settings.min_score()));
+    let below = |score: Option<f64>| score.is_some_and(|s| s < min_score);
     outln!(
         "{:>3}  {:>5}  {:<7}  {:<7}  {:>5}  {:<8}  TITLE",
         "#",
@@ -924,15 +926,19 @@ fn list_shorts(paths: &Paths, id: i64) -> Result<()> {
         outln!(
             "{:>3}  {:>5}  {:<7}  {:<7}  {:>5}  {:<8}  {}",
             short.position,
-            short
-                .score
-                .map_or_else(|| "-".into(), |s| format!("{s:.0}")),
+            short.score.map_or_else(
+                || "-".into(),
+                |s| format!("{s:.0}{}", if below(Some(s)) { "*" } else { "" })
+            ),
             hms(short.start_s),
             hms(short.end_s),
             minutes(short.duration()),
             short.status.as_str(),
             berber_core::censor::shown(title, censor)
         );
+    }
+    if shorts.iter().any(|short| below(short.score)) {
+        outln!("* below min_score {min_score:.0}: kept so a long stream has enough to choose from");
     }
     let counts = open_store(paths)?.short_counts(id)?;
     outln!(

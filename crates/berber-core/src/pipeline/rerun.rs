@@ -71,7 +71,7 @@ fn kept(
         "signals" => vec![paths.signals_path(id)],
         "moments" => vec![paths.moments_path(id), paths.moments_parts_dir(id)],
         "shorts" => vec![paths.shorts_parts_dir(id)],
-        "framing" => vec![paths.framing_path(id)],
+        "framing" => vec![paths.framing_path(id), paths.framing_parts_dir(id)],
         "layout" => vec![paths.layout_parts_dir(id)],
         "render" => store
             .shorts(id)?

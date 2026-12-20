@@ -1,18 +1,29 @@
 use std::path::Path;
 use std::process::Command;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Stage, StageContext};
 use crate::framing::{
-    self, BURST_FPS, BURST_S, Faces, Framing as Found, Gray, Rgb, SAMPLES, Sample, Video,
+    self, BURST_FPS, BURST_S, Faces, Framing as Found, Gray, Rgb, SAMPLES, Sample, Shot, Video,
     analysis_size,
 };
+use crate::moments::Ranges;
+use crate::moments::parts::{self, Parts};
 use crate::platform::require_file;
+use crate::render::captions::Stitch;
 use crate::render::graph::SourceInfo;
+use crate::settings::Profile;
+use crate::store::{Short, ShortStatus};
 use crate::{Error, Message, Models, Result, Tool};
 
-/// Finds where the camera and the screen are in the stream's video, once: `framing.json`.
+/// Moments looked at per short: one per this many seconds of it...
+const SHOT_EVERY_S: f64 = 8.0;
+/// ...but at least this many and at most this many.
+const SHOTS: (usize, usize) = (6, 12);
+
+/// Finds where the camera and the screen are: once across the stream, `framing.json`, then in
+/// each short's own frames, kept in `framing.parts`.
 pub struct Framing;
 
 impl Stage for Framing {
@@ -21,41 +32,159 @@ impl Stage for Framing {
     }
 
     fn run(&self, ctx: &mut StageContext) -> Result<()> {
-        let target = ctx.paths().framing_path(ctx.stream().id);
-        if Found::read(&target).is_ok_and(|found| found.version == framing::VERSION) {
-            return ctx.progress(1.0, None);
+        let stream = stream_framing(ctx)?;
+        let shorts: Vec<Short> = ctx
+            .store()
+            .shorts(ctx.stream().id)?
+            .into_iter()
+            .filter(|s| matches!(s.status, ShortStatus::Pending | ShortStatus::Approved))
+            .collect();
+        let mut framings = ShortFramings::open(ctx, stream)?;
+        for (k, short) in shorts.iter().enumerate() {
+            ctx.check_cancelled()?;
+            framings.get(ctx, &short.ranges)?;
+            let done = (k + 1) as f64 / shorts.len() as f64;
+            ctx.progress(0.5 + 0.5 * done, None)?;
+        }
+        ctx.progress(1.0, None)
+    }
+}
+
+pub(crate) fn stream_framing(ctx: &mut StageContext) -> Result<Found> {
+    let target = ctx.paths().framing_path(ctx.stream().id);
+    if let Ok(found) = Found::read(&target)
+        && found.version == framing::VERSION
+    {
+        return Ok(found);
+    }
+    let video = ctx.paths().video_path(ctx.stream());
+    require_file(&video)?;
+    let info = probe(ctx, &video)?;
+    let mut faces = load_faces(ctx)?;
+    let size = Video {
+        width: info.width,
+        height: info.height,
+        fps: info.fps,
+    };
+    let duration = info.duration.or(ctx.stream().duration_s).unwrap_or(0.0);
+    let times = framing::sample_times(duration, SAMPLES);
+    let mut samples = Vec::new();
+    for (i, at) in times.iter().enumerate() {
+        ctx.check_cancelled()?;
+        let color = color_frame(ctx, &video, *at, size)?;
+        let gray = gray_burst(ctx, &video, *at, size)?;
+        samples.push(Sample {
+            at: *at,
+            color,
+            gray,
+        });
+        let message = Message::FramingMoment {
+            done: i + 1,
+            total: times.len(),
+        };
+        ctx.progress(0.5 * (i + 1) as f64 / times.len() as f64, Some(message))?;
+    }
+    let found = framing::detect(&samples, &mut faces, size, ctx.settings().profile)?;
+    found.write(&target)?;
+    Ok(found)
+}
+
+#[derive(Serialize)]
+struct Recipe {
+    version: u32,
+    profile: Profile,
+    stream: Option<framing::Cam>,
+}
+
+pub(crate) struct ShortFramings {
+    parts: Parts,
+    stream: Found,
+    faces: Option<Faces>,
+}
+
+impl ShortFramings {
+    pub fn open(ctx: &StageContext, stream: Found) -> Result<Self> {
+        let parts = open_parts(
+            &ctx.paths().framing_parts_dir(ctx.stream().id),
+            ctx.settings().profile,
+            &stream,
+        )?;
+        Ok(Self {
+            parts,
+            stream,
+            faces: None,
+        })
+    }
+
+    /// A stream where no face was seen anywhere is taken to show none in any short.
+    pub fn get(&mut self, ctx: &StageContext, ranges: &Ranges) -> Result<Found> {
+        let key = key(ranges);
+        if let Some(found) = self.parts.get::<Found>(&key)
+            && found.version == framing::VERSION
+        {
+            return Ok(found);
+        }
+        if self.stream.faces_seen == 0 {
+            return Ok(self.stream.clone());
         }
         let video = ctx.paths().video_path(ctx.stream());
         require_file(&video)?;
-        let info = probe(ctx, &video)?;
-        let mut faces = load_faces(ctx)?;
-        let size = Video {
-            width: info.width,
-            height: info.height,
-            fps: info.fps,
-        };
-        let duration = info.duration.or(ctx.stream().duration_s).unwrap_or(0.0);
-        let times = framing::sample_times(duration, SAMPLES);
-        let mut samples = Vec::new();
-        for (i, at) in times.iter().enumerate() {
+        let size = self.stream.video;
+        let mut shots = Vec::new();
+        for at in shot_times(ranges) {
             ctx.check_cancelled()?;
-            let color = color_frame(ctx, &video, *at, size)?;
-            let gray = gray_burst(ctx, &video, *at, size)?;
-            samples.push(Sample {
-                at: *at,
-                color,
-                gray,
+            shots.push(Shot {
+                at,
+                color: color_frame(ctx, &video, at, size)?,
             });
-            let message = Message::FramingMoment {
-                done: i + 1,
-                total: times.len(),
-            };
-            ctx.progress((i + 1) as f64 / (times.len() + 1) as f64, Some(message))?;
         }
-        let found = framing::detect(&samples, &mut faces, size, ctx.settings().profile)?;
-        found.write(&target)?;
-        ctx.progress(1.0, None)
+        if self.faces.is_none() {
+            self.faces = Some(load_faces(ctx)?);
+        }
+        let faces = self.faces.as_mut().expect("just loaded");
+        let found =
+            framing::detect_short(&shots, faces, size, ctx.settings().profile, &self.stream)?;
+        self.parts.save(&key, &found)?;
+        Ok(found)
     }
+}
+
+fn open_parts(dir: &Path, profile: Profile, stream: &Found) -> Result<Parts> {
+    let recipe = Recipe {
+        version: framing::VERSION,
+        profile,
+        stream: stream.cam,
+    };
+    Parts::open(dir, &recipe)
+}
+
+fn key(ranges: &Ranges) -> String {
+    let ranges = serde_json::to_string(ranges).expect("numbers serialize");
+    parts::fingerprint(&[&ranges])
+}
+
+#[cfg(test)]
+pub(crate) fn keep_short_framing(
+    dir: &Path,
+    profile: Profile,
+    stream: &Found,
+    ranges: &Ranges,
+    found: &Found,
+) {
+    open_parts(dir, profile, stream)
+        .unwrap()
+        .save(&key(ranges), found)
+        .unwrap();
+}
+
+/// Moments spread evenly across the short, in seconds of the stream.
+fn shot_times(ranges: &Ranges) -> Vec<f64> {
+    let stitch = Stitch::new(ranges);
+    let duration = stitch.duration();
+    let count = ((duration / SHOT_EVERY_S).round() as usize).clamp(SHOTS.0, SHOTS.1);
+    (0..count)
+        .filter_map(|i| stitch.to_source(duration * (i as f64 + 0.5) / count as f64))
+        .collect()
 }
 
 pub(crate) fn load_faces(ctx: &StageContext) -> Result<Faces> {
@@ -258,6 +387,15 @@ pub(crate) fn gray_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shots_spread_across_the_short() {
+        let times = shot_times(&vec![(100.0, 124.0), (200.0, 224.0)]);
+        assert_eq!(times.len(), 6);
+        assert_eq!(times[0], 104.0);
+        assert!(times[2] < 124.0 && times[3] > 200.0, "{times:?}");
+        assert_eq!(shot_times(&vec![(0.0, 600.0)]).len(), 12);
+    }
 
     #[test]
     fn reads_ffprobe() {

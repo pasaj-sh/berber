@@ -43,6 +43,9 @@ to a different topic for good. A complete topic is worth more than a short one."
     context_s: (45.0, 180.0),
     find_min_score: 6.0,
     min_score: 7,
+    floor_every_s: 45.0 * 60.0,
+    sees_frames: false,
+    face_alone_h: 1.0 / 6.0,
     weights: Weights {
         chat: 0.5,
         loudness: 0.25,

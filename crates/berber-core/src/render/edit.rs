@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::captions::{self, Cue, Stitch};
-use crate::framing::{Activity, Cam, CamKind, CropBox, Framing, Layout};
+use crate::framing::{Activity, CamKind, CropBox, Framing, Layout};
 use crate::moments::Ranges;
 use crate::settings::{Profile, Settings};
 use crate::store::Short;
@@ -198,30 +198,25 @@ pub fn bubble_seconds(text: &str) -> f64 {
     (2.5 + text.chars().count() as f64 / 20.0).clamp(4.0, 9.0)
 }
 
-/// What was seen in the short's own frames.
+/// What was seen in the short's own frames besides its framing.
 #[derive(Default)]
 pub struct Seen {
-    /// A camera filling the picture, which streams switch to now and then.
-    pub full_cam: Option<Cam>,
     /// Where things happen on the screen.
     pub activity: Option<Activity>,
 }
 
-/// The layout a short is made in: a camera filling the picture is all there is to show;
-/// otherwise the one chosen for the short, if the stream allows it, or the stream's own.
-pub fn layout(short: &Short, framing: &Framing, full_cam: bool, profile: Profile) -> Layout {
-    if full_cam || framing.cam.is_some_and(|c| c.kind == CamKind::Full) {
-        return Layout::Face;
-    }
+/// The layout a short is made in: the one chosen for it, if what it shows allows it, or else
+/// the one its framing starts as.
+pub fn layout(short: &Short, framing: &Framing, profile: Profile) -> Layout {
     short
         .layout
         .filter(|layout| framing.layouts(profile).contains(layout))
         .unwrap_or_else(|| framing.default_layout(profile))
 }
 
-/// What a short starts as: its layout, the part of the screen where most happens, the
-/// captions from the transcript in the settings' style, the chat message it answers, and the
-/// settings' logo and end card.
+/// What a short starts as, from what its own frames show (`framing`): its layout, the part of
+/// the screen where most happens, the captions from the transcript in the settings' style,
+/// the chat message it answers, and the settings' logo and end card.
 pub fn generate(
     short: &Short,
     source: &Path,
@@ -233,8 +228,8 @@ pub fn generate(
     let stitch = Stitch::new(&short.ranges);
     let words = captions::glue(stitch.words(segments));
     let video = framing.video;
-    let cam = seen.full_cam.or(framing.cam);
-    let layout = layout(short, framing, seen.full_cam.is_some(), settings.profile);
+    let cam = framing.cam;
+    let layout = layout(short, framing, settings.profile);
     let usual = match layout {
         Layout::Game => CropBox::fit(
             0.0,
@@ -266,14 +261,10 @@ pub fn generate(
         (Layout::Game, _) => {
             let side = f64::from(cam.crop.w.min(cam.crop.h));
             let (cx, cy) = cam.face.center();
-            CropBox::fit(
-                cx - side / 2.0,
-                cy - side / 2.0,
-                side,
-                side,
-                video.width,
-                video.height,
-            )
+            let (x0, y0) = (f64::from(cam.crop.x), f64::from(cam.crop.y));
+            let x = (cx - side / 2.0).clamp(x0, x0 + f64::from(cam.crop.w) - side);
+            let y = (cy - side / 2.0).clamp(y0, y0 + f64::from(cam.crop.h) - side);
+            CropBox::fit(x, y, side, side, video.width, video.height)
         }
         _ => cam.crop,
     });
@@ -327,6 +318,7 @@ pub fn generate(
 pub(crate) mod tests {
     use super::*;
     use crate::chat::ChatMessage;
+    use crate::framing::Cam;
     use crate::framing::{Video, screen_box};
     use crate::store::ShortStatus;
     use crate::transcript::word;
@@ -365,6 +357,7 @@ pub(crate) mod tests {
             confidence: 0.9,
             samples: 12,
             faces_seen: 11,
+            scenes: Vec::new(),
         }
     }
 
@@ -467,11 +460,8 @@ pub(crate) mod tests {
         let scene = generate(
             &short,
             Path::new("/videos/vod.mp4"),
-            &framing(Layout::FaceScreen, Some(overlay())),
-            &Seen {
-                full_cam: Some(full),
-                ..Seen::default()
-            },
+            &framing(Layout::Face, Some(full)),
+            &Seen::default(),
             &segments(),
             &settings,
         );
@@ -618,23 +608,15 @@ pub(crate) mod tests {
             ..overlay()
         };
         assert_eq!(
-            layout(&short, &with_cam, true, Profile::Software),
-            Layout::Face,
-            "a camera filling this short's frames"
-        );
-        assert_eq!(
             layout(
                 &short,
                 &framing(Layout::Face, Some(full)),
-                false,
                 Profile::Software
             ),
-            Layout::Face
+            Layout::Face,
+            "a camera filling this short's frames"
         );
-        assert_eq!(
-            layout(&short, &with_cam, false, Profile::Gaming),
-            Layout::Screen
-        );
+        assert_eq!(layout(&short, &with_cam, Profile::Gaming), Layout::Screen);
     }
 
     #[test]
@@ -655,10 +637,7 @@ pub(crate) mod tests {
             }
         };
         let activity = Activity::measure(&[vec![frame(10), frame(90), frame(170)]], 1920);
-        let seen = Seen {
-            full_cam: None,
-            activity,
-        };
+        let seen = Seen { activity };
         let edit = generate(
             &short(vec![(100.0, 110.0)]),
             Path::new("/videos/vod.mp4"),

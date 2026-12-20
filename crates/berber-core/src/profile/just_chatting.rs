@@ -43,6 +43,9 @@ punchline or the reaction to it. Do not stop before the payoff.
     context_s: (45.0, 120.0),
     find_min_score: 6.0,
     min_score: 7,
+    floor_every_s: 45.0 * 60.0,
+    sees_frames: false,
+    face_alone_h: 1.0 / 6.0,
     weights: Weights {
         chat: 1.0,
         loudness: 0.75,

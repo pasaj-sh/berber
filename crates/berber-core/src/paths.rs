@@ -17,6 +17,7 @@ const MOMENTS_FILE: &str = "moments.json";
 const MOMENTS_PARTS_DIR: &str = "moments.parts";
 const SHORTS_PARTS_DIR: &str = "shorts.parts";
 const LAYOUT_PARTS_DIR: &str = "layout.parts";
+const FRAMING_PARTS_DIR: &str = "framing.parts";
 const USAGE_FILE: &str = "usage.json";
 const FRAMING_FILE: &str = "framing.json";
 const SHORTS_DIR: &str = "shorts";
@@ -144,6 +145,11 @@ impl Paths {
         self.stream_dir_path(stream_id).join(FRAMING_FILE)
     }
 
+    /// What each short shows, by its ranges, so a render looks at its frames only once.
+    pub fn framing_parts_dir(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(FRAMING_PARTS_DIR)
+    }
+
     /// Everything made for one short, by its number in the list.
     pub fn short_dir(&self, stream_id: i64, position: i64) -> PathBuf {
         self.stream_dir_path(stream_id)
@@ -249,6 +255,7 @@ mod tests {
         assert_eq!(paths.moments_parts_dir(1), dir.join("moments.parts"));
         assert_eq!(paths.shorts_parts_dir(1), dir.join("shorts.parts"));
         assert_eq!(paths.layout_parts_dir(1), dir.join("layout.parts"));
+        assert_eq!(paths.framing_parts_dir(1), dir.join("framing.parts"));
         assert_eq!(paths.usage_path(1), dir.join("usage.json"));
         assert_eq!(paths.framing_path(1), dir.join("framing.json"));
         assert_eq!(paths.edit_path(1, 12), dir.join("shorts/12/edit.json"));

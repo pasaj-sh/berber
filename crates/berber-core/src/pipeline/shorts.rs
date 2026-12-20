@@ -2,10 +2,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::ask::{self, Connect, Spend};
+use super::framing::jpeg_frame;
 use super::{Stage, StageContext};
 use crate::chat::ChatMessage;
 use crate::learn::Learned;
-use crate::llm::{Effort, Llm, Request, Structured, schema_for};
+use crate::llm::{Effort, Image, Llm, Request, Structured, schema_for};
 use crate::moments::cut::{self, Ranges};
 use crate::moments::parts::{self, Parts};
 use crate::moments::{self, Candidate, Candidates, Timeline, Word, clock, parse_clock};
@@ -31,6 +32,10 @@ const CHAT_AFTER_S: f64 = 10.0;
 const CHAT_MAX: usize = 100;
 /// How much of the short's speech is shown when picking its chat message.
 const CHAT_CLIP_WORDS: usize = 120;
+/// Frames of a candidate shown when cutting it, for profiles that look...
+const FRAMES: usize = 4;
+/// ...this wide.
+const FRAME_WIDTH: u32 = 512;
 
 /// Cuts a short from every candidate worth it: exact ranges moved onto sentence boundaries, a
 /// second look at whether the moment goes on, title, description and score; then picks the
@@ -66,6 +71,8 @@ pub struct Clip {
     pub description: String,
     /// One sentence: why this cut
     pub reason: String,
+    /// True if silence inside the moment is the only thing wrong with it
+    pub dead_air: bool,
 }
 
 impl Structured for Clip {}
@@ -141,6 +148,7 @@ struct Recipe<'a> {
     context_s: (f64, f64),
     signals: u32,
     transcript: &'a str,
+    frames: (usize, u32),
 }
 
 /// What every cut needs to see.
@@ -149,6 +157,14 @@ struct Material<'a> {
     words: &'a [Word],
     timeline: &'a Timeline<'a>,
     chat: &'a [ChatMessage],
+    /// Loud stretches, whose silence is not dead air.
+    loud: Vec<(f64, f64)>,
+}
+
+#[derive(Default)]
+struct Shown {
+    times: Vec<f64>,
+    images: Vec<Image>,
 }
 
 impl Stage for Shorts {
@@ -191,6 +207,7 @@ impl Stage for Shorts {
             words: &words,
             timeline: &timeline,
             chat: &viewers,
+            loud: signals.loud().iter().map(|l| (l.start, l.end)).collect(),
         };
 
         let mut candidates: Vec<&Candidate> = found
@@ -225,6 +242,11 @@ impl Stage for Shorts {
             context_s: spec.context_s,
             signals: signals::VERSION,
             transcript: meta.as_ref().map_or("", |m| m.created_at.as_str()),
+            frames: if spec.sees_frames {
+                (FRAMES, FRAME_WIDTH)
+            } else {
+                (0, 0)
+            },
         };
         let parts = Parts::open(&paths.shorts_parts_dir(id), &recipe)?;
         let cut_key = |c: &Candidate| format!("{:.1}-{:.1}", c.start, c.end);
@@ -242,12 +264,33 @@ impl Stage for Shorts {
         };
         ctx.progress(0.9 * finished as f64 / steps, Some(progress(finished)))?;
         if !todo.is_empty() {
+            let mut shown: Vec<Shown> = Vec::with_capacity(todo.len());
+            if spec.sees_frames {
+                let video = paths.video_path(ctx.stream());
+                for &index in &todo {
+                    ctx.check_cancelled()?;
+                    let times = frame_times(candidates[index], &material.loud);
+                    let mut frames = Shown::default();
+                    for at in times {
+                        if let Some(image) =
+                            Image::from_bytes(jpeg_frame(ctx, &video, at, FRAME_WIDTH)?)
+                        {
+                            frames.times.push(at);
+                            frames.images.push(image);
+                        }
+                    }
+                    shown.push(frames);
+                }
+            } else {
+                shown.resize_with(todo.len(), Shown::default);
+            }
             let llm = (self.connect)(&settings, model)?.with_cancel(ctx.cancel_flag());
             let systems = (pick_system.as_str(), check_system.as_str());
+            let jobs: Vec<(usize, &Shown)> = todo.iter().copied().zip(&shown).collect();
             ask::in_parallel(
                 ctx,
-                &todo,
-                |&index| cut_candidate(&llm, systems, &material, candidates[index]),
+                &jobs,
+                |&(index, shown)| cut_candidate(&llm, systems, &material, candidates[index], shown),
                 |ctx, at, cut| {
                     let index = todo[at];
                     parts.save(&cut_key(candidates[index]), &cut)?;
@@ -277,6 +320,30 @@ impl Stage for Shorts {
                 .all(|(other, _)| cut::overlap(&short.ranges, &other.ranges) < REPEATS)
             {
                 picked.push((short, cut));
+            }
+        }
+        let floor = floor(stream_end, spec);
+        if picked.len() < floor {
+            let mut near: Vec<(f64, &CutShort, &Cut)> = Vec::new();
+            for (candidate, cut) in candidates.iter().zip(&cuts) {
+                if let Some(cut) = cut
+                    && let Some(short) = &cut.short
+                    && short.score + 1 == learned.min_score()
+                {
+                    near.push((f64::from(short.score) + candidate.rank(), short, cut));
+                }
+            }
+            near.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, short, cut) in near {
+                if picked.len() >= floor {
+                    break;
+                }
+                if picked
+                    .iter()
+                    .all(|(other, _)| cut::overlap(&short.ranges, &other.ranges) < REPEATS)
+                {
+                    picked.push((short, cut));
+                }
             }
         }
 
@@ -357,6 +424,11 @@ impl Stage for Shorts {
     }
 }
 
+/// How many shorts a stream `duration` long should give at least, by the profile.
+fn floor(duration: Option<f64>, spec: &Spec) -> usize {
+    duration.map_or(0, |d| (d / spec.floor_every_s).floor().max(0.0) as usize)
+}
+
 fn with_guidance(system: String, guidance: &str) -> String {
     if guidance.is_empty() {
         system
@@ -370,6 +442,7 @@ fn cut_candidate(
     (pick_system, check_system): (&str, &str),
     material: &Material<'_>,
     candidate: &Candidate,
+    shown: &Shown,
 ) -> Result<Cut> {
     let spec = material.spec;
     let mut cut = Cut {
@@ -385,7 +458,7 @@ fn cut_candidate(
     };
     let (before, after) = spec.context_s;
     let (from, to) = ((candidate.start - before).max(0.0), candidate.end + after);
-    let context = format!(
+    let mut context = format!(
         "Candidate moment: {} ({}, {} to {}). {}\n\n{}",
         candidate.topic,
         candidate.kind,
@@ -394,14 +467,56 @@ fn cut_candidate(
         candidate.why,
         material.timeline.render(from, to, true)
     );
-    let request = Request::<Clip>::new(pick_system, PICK_INSTRUCTION)
-        .context(context)
-        .effort(Effort::High);
-    let Some(answer) = ask::soft(llm.ask(&request))? else {
+    if !shown.images.is_empty() {
+        let times: Vec<String> = shown.times.iter().map(|&at| clock(at, true)).collect();
+        context.push_str(&format!(
+            "\n\nFRAMES: {} pictures of the stream follow, at {}.",
+            times.len(),
+            times.join(", ")
+        ));
+    }
+    let ask = |extra: Option<String>| {
+        let mut request = Request::<Clip>::new(pick_system, PICK_INSTRUCTION)
+            .context(context.clone())
+            .effort(Effort::High);
+        if let Some(extra) = extra {
+            request = request.context(extra);
+        }
+        for image in &shown.images {
+            request = request.image(image.clone());
+        }
+        ask::soft(llm.ask(&request))
+    };
+    let Some(answer) = ask(None)? else {
         return dropped(cut, "Claude gave no usable answer".into());
     };
     cut.spend.add(Spend::of(&answer));
-    let clip = answer.value;
+    let mut model = answer.model;
+    let mut clip = answer.value;
+    if !clip.keep && clip.dead_air {
+        let proposed = parse_ranges(&clip.ranges)
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| vec![(candidate.start, candidate.end)]);
+        let proposed = cut::tidy(&cut::snap(&proposed, material.words), material.words);
+        let trimmed = cut::without_dead_air(&proposed, material.words, &material.loud);
+        if !trimmed.is_empty() && !cut::same_ranges(&trimmed, &proposed) {
+            let kept: Vec<String> = trimmed
+                .iter()
+                .map(|&(x, y)| format!("{}-{}", clock(x, true), clock(y, true)))
+                .collect();
+            let note = format!(
+                "SILENCE CUT OUT: the short would keep only {}; the silent stretches between \
+                 these are removed with jump cuts, so it has no dead air. Judge the moment as \
+                 it will be.",
+                kept.join(", ")
+            );
+            if let Some(again) = ask(Some(note))? {
+                cut.spend.add(Spend::of(&again));
+                model = again.model;
+                clip = again.value;
+            }
+        }
+    }
     if !clip.keep {
         return dropped(
             cut,
@@ -423,12 +538,16 @@ fn cut_candidate(
         ranges,
         &mut cut.spend,
     )?;
-    let duration = cut::duration(&ranges);
-    if duration < spec.hard_min_s || duration > spec.short_s.1 {
-        return dropped(cut, format!("{duration:.0} s long"));
-    }
+    let Some(ranges) = cut::fit(&ranges, material.words, spec.short_s.1) else {
+        return dropped(cut, format!("{:.0} s long", cut::duration(&ranges)));
+    };
     if cut::too_stitched(&ranges) {
         return dropped(cut, format!("too stitched ({} parts)", ranges.len()));
+    }
+    let ranges = cut::without_dead_air(&ranges, material.words, &material.loud);
+    let duration = cut::duration(&ranges);
+    if duration < spec.hard_min_s {
+        return dropped(cut, format!("{duration:.0} s long"));
     }
     cut.short = Some(CutShort {
         ranges,
@@ -436,10 +555,30 @@ fn cut_candidate(
         title: clip.title.trim().to_string(),
         description: clip.description.trim().to_string(),
         reason: clip.reason.trim().to_string(),
-        model: answer.model,
+        model,
         extended,
     });
     Ok(cut)
+}
+
+/// When to show frames of a candidate: spread across it, one of them at its loudest moment
+/// if it has one.
+fn frame_times(candidate: &Candidate, loud: &[(f64, f64)]) -> Vec<f64> {
+    let (start, end) = (candidate.start, candidate.end.max(candidate.start));
+    let mut times: Vec<f64> = (0..FRAMES)
+        .map(|i| start + (end - start) * (i as f64 + 0.5) / FRAMES as f64)
+        .collect();
+    if let Some(&(a, b)) = loud.iter().find(|&&(a, b)| a < end && b > start) {
+        let peak = ((a + b) / 2.0).clamp(start, end);
+        if let Some(nearest) = times
+            .iter_mut()
+            .min_by(|x, y| (**x - peak).abs().total_cmp(&(**y - peak).abs()))
+        {
+            *nearest = peak;
+        }
+        times.sort_by(f64::total_cmp);
+    }
+    times
 }
 
 /// The ranges in seconds, in order, without empty ones; `None` if a time cannot be read.
@@ -659,6 +798,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn long_streams_have_a_floor_and_frames_land_on_the_peak() {
+        let gaming = Profile::Gaming.spec();
+        assert_eq!(floor(Some(8.5 * 3600.0), gaming), 11);
+        assert_eq!(floor(Some(1800.0), gaming), 0);
+        assert_eq!(floor(None, gaming), 0);
+
+        let candidate = Candidate {
+            start: 100.0,
+            end: 180.0,
+            topic: String::new(),
+            kind: crate::profile::Kind::Fail,
+            score: 7.0,
+            why: String::new(),
+            signal: 0.0,
+        };
+        assert_eq!(frame_times(&candidate, &[]), [110.0, 130.0, 150.0, 170.0]);
+        assert_eq!(
+            frame_times(&candidate, &[(160.0, 166.0), (300.0, 302.0)]),
+            [110.0, 130.0, 150.0, 163.0]
+        );
+    }
+
     fn find_answer() -> Value {
         json!({"segments": [
             {"start": "0:00:55", "end": "0:02:30", "topic": "Rust neden zor", "kind": "chat_answer",
@@ -672,12 +834,12 @@ mod tests {
 
     fn pick_answer(context: &str) -> Value {
         if context.contains("Rust neden zor") {
-            json!({"keep": true, "score": 8,
+            json!({"keep": true, "score": 8, "dead_air": false,
                    "ranges": [{"start": "0:01:01.0", "end": "0:02:12.0"}],
                    "title": "Rust neden zor? Borrow checker'ı anlamak", "description": "Bir izleyicinin sorusuna cevap.",
                    "reason": "Soru ve cevap tek başına anlaşılıyor."})
         } else {
-            json!({"keep": true, "score": 6,
+            json!({"keep": true, "score": 6, "dead_air": false,
                    "ranges": [{"start": "0:04:00.0", "end": "0:04:40.0"}],
                    "title": "Test yazın", "description": "Kısa bir tavsiye.",
                    "reason": "Bağlamsız zayıf."})
