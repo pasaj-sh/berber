@@ -1,4 +1,17 @@
-# Berber
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/berber-logo-dark.svg">
+    <img src="assets/berber-logo-light.svg" width="320" alt="Berber">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License: MIT OR Apache-2.0"></a>
+  <img src="https://img.shields.io/badge/rust-2024%20edition-orange?logo=rust" alt="Rust 2024 edition">
+  <img src="https://img.shields.io/badge/UI-GPUI-black" alt="Built with GPUI">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Windows, macOS, Linux">
+  <img src="https://img.shields.io/badge/status-early%20development-yellow" alt="Status: early development">
+</p>
 
 Your stream's barber: Berber trims long livestream VODs into vertical shorts.
 
