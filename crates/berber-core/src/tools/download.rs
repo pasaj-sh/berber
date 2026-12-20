@@ -10,7 +10,7 @@ use tempfile::NamedTempFile;
 use crate::{Error, Result};
 
 pub(crate) const USER_AGENT: &str = concat!("berber/", env!("CARGO_PKG_VERSION"));
-const MAX_DOWNLOAD: u64 = 1 << 30;
+pub(crate) const MAX_DOWNLOAD: u64 = 1 << 30;
 
 /// Receives download progress. `total` is `None` when the server does not send a length.
 pub trait Progress {
@@ -85,6 +85,13 @@ impl Client {
             .map_err(http_error(url))
     }
 
+    pub fn json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
+        self.get(url)?
+            .body_mut()
+            .read_json()
+            .map_err(http_error(url))
+    }
+
     pub fn checksum(&self, release: &Release, list: &str, file: &str) -> Result<String> {
         let url = release.asset_url(list)?;
         let sums = self
@@ -104,15 +111,12 @@ impl Client {
         name: &str,
         dir: &Path,
         sha256: &str,
+        limit: u64,
         progress: &mut dyn Progress,
     ) -> Result<NamedTempFile> {
         let mut response = self.get(url)?;
         let total = response.body().content_length();
-        let reader = response
-            .body_mut()
-            .with_config()
-            .limit(MAX_DOWNLOAD)
-            .reader();
+        let reader = response.body_mut().with_config().limit(limit).reader();
         save_verified(reader, total, name, dir, sha256, progress)
     }
 }
@@ -275,6 +279,13 @@ fn archive_error<E: std::fmt::Display>(archive: &Path) -> impl FnOnce(E) -> Erro
     }
 }
 
+/// Moves a verified file over `dest` in one rename.
+pub(crate) fn install_file(file: NamedTempFile, dest: &Path) -> Result<()> {
+    file.persist(dest)
+        .map_err(|err| Error::io(dest)(err.error))?;
+    Ok(())
+}
+
 /// Marks a verified file executable and moves it over `dest` in one rename.
 pub(crate) fn install_executable(file: NamedTempFile, dest: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -284,9 +295,7 @@ pub(crate) fn install_executable(file: NamedTempFile, dest: &Path) -> Result<()>
             .set_permissions(std::fs::Permissions::from_mode(0o755))
             .map_err(Error::io(file.path()))?;
     }
-    file.persist(dest)
-        .map_err(|err| Error::io(dest)(err.error))?;
-    Ok(())
+    install_file(file, dest)
 }
 
 #[cfg(test)]

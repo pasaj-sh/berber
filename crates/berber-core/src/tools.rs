@@ -319,6 +319,7 @@ impl Tools {
             asset,
             &self.dir,
             &sha256,
+            download::MAX_DOWNLOAD,
             progress,
         )?;
         download::install_executable(file, &self.managed_path(Tool::YtDlp))?;
@@ -339,6 +340,7 @@ impl Tools {
             asset.name,
             &self.dir,
             sha256,
+            download::MAX_DOWNLOAD,
             progress,
         )?;
         let wanted: Vec<String> = tools

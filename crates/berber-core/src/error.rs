@@ -110,6 +110,18 @@ pub enum Error {
         line: usize,
         source: serde_json::Error,
     },
+    #[error("the {0} speech model is not installed; run `berber models install`")]
+    ModelMissing(crate::settings::WhisperModel),
+    #[error("speech recognition: {0}")]
+    Whisper(String),
+    #[error("{path}: {message}")]
+    AudioFormat { path: PathBuf, message: String },
+    #[error("{path}:{line}: {source}")]
+    TranscriptFile {
+        path: PathBuf,
+        line: usize,
+        source: serde_json::Error,
+    },
     #[error("invalid tools manifest {path}: {source}")]
     ManifestParse {
         path: PathBuf,

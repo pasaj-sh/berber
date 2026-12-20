@@ -10,6 +10,11 @@ publish.workspace = true
 name = "berber"
 path = "src/main.rs"
 
+[features]
+cuda = ["berber-core/cuda"]
+vulkan = ["berber-core/vulkan"]
+metal = ["berber-core/metal"]
+
 [dependencies]
 anyhow.workspace = true
 berber-core.workspace = true

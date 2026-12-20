@@ -9,6 +9,9 @@ use crate::{Error, Result, Source};
 const VIDEO_FILE: &str = "source.mp4";
 const CHAT_FILE: &str = "chat.jsonl";
 const AUDIO_FILE: &str = "audio.wav";
+const TRANSCRIPT_FILE: &str = "transcript.jsonl";
+const TRANSCRIPT_META_FILE: &str = "transcript.meta.json";
+const TRANSCRIPT_PARTS_DIR: &str = "transcript.parts";
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -83,6 +86,19 @@ impl Paths {
         self.stream_dir_path(stream_id).join(AUDIO_FILE)
     }
 
+    pub fn transcript_path(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(TRANSCRIPT_FILE)
+    }
+
+    pub fn transcript_meta_path(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(TRANSCRIPT_META_FILE)
+    }
+
+    /// Chunks finished by a transcription that has not finished yet.
+    pub fn transcript_parts_dir(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(TRANSCRIPT_PARTS_DIR)
+    }
+
     pub fn models_dir(&self) -> Result<PathBuf> {
         create(self.data_dir.join("models"))
     }
@@ -151,6 +167,12 @@ mod tests {
         assert_eq!(paths.video_path(&stream), dir.join("source.mp4"));
         assert_eq!(paths.chat_path(1), dir.join("chat.jsonl"));
         assert_eq!(paths.audio_path(1), dir.join("audio.wav"));
+        assert_eq!(paths.transcript_path(1), dir.join("transcript.jsonl"));
+        assert_eq!(
+            paths.transcript_meta_path(1),
+            dir.join("transcript.meta.json")
+        );
+        assert_eq!(paths.transcript_parts_dir(1), dir.join("transcript.parts"));
 
         stream.source = Source::File("/videos/vod.mkv".into());
         assert_eq!(paths.video_path(&stream), Path::new("/videos/vod.mkv"));

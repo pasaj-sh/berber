@@ -7,9 +7,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use berber_core::pipeline::Event;
+use berber_core::settings::WhisperModel;
 use berber_core::store::{JobStatus, Stream, StreamStatus};
 use berber_core::tools::UpdateOutcome;
-use berber_core::{Error, Paths, Pipeline, Settings, Source, Store, Tools, Worker, chat};
+use berber_core::{
+    Error, Models, Paths, Pipeline, Settings, Source, Store, Tools, Worker, chat, models,
+    transcript,
+};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -46,6 +50,16 @@ enum Command {
         #[arg(long, value_name = "N")]
         limit: Option<usize>,
     },
+    /// Print a stream's transcript
+    Transcript {
+        id: i64,
+        /// Start at this point of the stream, e.g. 1:02:30
+        #[arg(long, value_name = "H:MM:SS", value_parser = parse_clock)]
+        from: Option<f64>,
+        /// Print only the first N lines
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
     /// Remove a stream and everything made from it
     Remove { id: i64 },
     /// Show or change settings
@@ -59,6 +73,20 @@ enum Command {
     Tools {
         #[command(subcommand)]
         action: Option<ToolsAction>,
+    },
+    /// Show or install the speech-to-text models
+    Models {
+        #[command(subcommand)]
+        action: Option<ModelsAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelsAction {
+    /// Download a model: fast, balanced or best (default: the one in the settings)
+    Install {
+        #[arg(value_parser = parse_model)]
+        model: Option<WhisperModel>,
     },
 }
 
@@ -96,6 +124,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Run { ids } => run_streams(&paths, ids),
         Command::Status { id } => status(&paths, id),
         Command::Chat { id, limit } => chat(&paths, id, limit),
+        Command::Transcript { id, from, limit } => print_transcript(&paths, id, from, limit),
         Command::Remove { id } => {
             open_store(&paths)?.remove_stream(id)?;
             let dir = paths.stream_dir_path(id);
@@ -113,6 +142,7 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Tools { action } => tools(&paths, action),
+        Command::Models { action } => models(&paths, action),
     }
 }
 
@@ -178,11 +208,19 @@ fn title(stream: &Stream) -> String {
 fn run_streams(paths: &Paths, ids: Vec<i64>) -> Result<()> {
     let store = open_store(paths)?;
     let streams: Vec<Stream> = if ids.is_empty() {
-        store
-            .streams()?
-            .into_iter()
-            .filter(|stream| stream.status != StreamStatus::Done)
-            .collect()
+        let stages = Pipeline::standard().stage_names();
+        let mut unfinished = Vec::new();
+        for stream in store.streams()? {
+            let jobs = store.jobs(stream.id)?;
+            let all_done = stages.iter().all(|stage| {
+                jobs.iter()
+                    .any(|job| job.stage == *stage && job.status == JobStatus::Done)
+            });
+            if stream.status != StreamStatus::Done || !all_done {
+                unfinished.push(stream);
+            }
+        }
+        unfinished
     } else {
         let mut streams: Vec<Stream> = Vec::new();
         for id in ids {
@@ -390,6 +428,59 @@ fn chat(paths: &Paths, id: i64, limit: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+fn print_transcript(paths: &Paths, id: i64, from: Option<f64>, limit: Option<usize>) -> Result<()> {
+    let store = open_store(paths)?;
+    store.stream(id)?.ok_or(Error::StreamNotFound(id))?;
+    let path = paths.transcript_path(id);
+    if !path.exists() {
+        bail!("#{id} has no transcript yet; run `berber run {id}`");
+    }
+    let primary = transcript::read_meta(&paths.transcript_meta_path(id))
+        .map(|meta| meta.primary)
+        .unwrap_or_default();
+    let from = from.unwrap_or(0.0);
+    let lines = transcript::read(&path)?
+        .into_iter()
+        .filter(|segment| segment.end > from)
+        .take(limit.unwrap_or(usize::MAX));
+    for segment in lines {
+        if segment.lang.is_empty() || primary.is_empty() || segment.lang == primary {
+            println!("{}  {}", hms(segment.start), segment.text);
+        } else {
+            println!(
+                "{}  [{}] {}",
+                hms(segment.start),
+                segment.lang,
+                segment.text
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `h:mm:ss`, `m:ss` or plain seconds.
+fn parse_clock(text: &str) -> Result<f64, String> {
+    let mut seconds = 0.0;
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.len() > 3 {
+        return Err(format!("`{text}` is not a time like 1:02:30"));
+    }
+    for part in parts {
+        let value: f64 = part
+            .parse()
+            .ok()
+            .filter(|v: &f64| v.is_finite() && *v >= 0.0)
+            .ok_or_else(|| format!("`{text}` is not a time like 1:02:30"))?;
+        seconds = seconds * 60.0 + value;
+    }
+    Ok(seconds)
+}
+
+fn parse_model(text: &str) -> Result<WhisperModel, String> {
+    WhisperModel::parse(text)
+        .ok_or_else(|| format!("expected one of: {}", WhisperModel::NAMES.join(", ")))
+}
+
 fn hms(seconds: f64) -> String {
     let total = seconds.round() as u64;
     format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
@@ -455,6 +546,50 @@ fn tools(paths: &Paths, action: Option<ToolsAction>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn models(paths: &Paths, action: Option<ModelsAction>) -> Result<()> {
+    let models = Models::new(paths)?;
+    let selected = Settings::load(&paths.config_path())?.whisper_model;
+    match action {
+        None => print_models(&models, selected),
+        Some(ModelsAction::Install { model }) => {
+            let model = model.unwrap_or(selected);
+            let file = models::file(model);
+            println!(
+                "installing the {model} model ({}) into {}",
+                file.name,
+                models.dir().display()
+            );
+            if models.install(model, &mut DownloadPrinter::default())? {
+                println!();
+            } else {
+                println!("already installed");
+            }
+            print_models(&models, selected);
+        }
+    }
+    Ok(())
+}
+
+fn print_models(models: &Models, selected: WhisperModel) {
+    println!("  {:<8}  {:<9}  {:>8}  FILE", "MODEL", "STATUS", "SIZE");
+    for status in models.status() {
+        let marker = if status.model == selected { '*' } else { ' ' };
+        let installed = if status.installed {
+            "installed"
+        } else {
+            "missing"
+        };
+        println!(
+            "{marker} {:<8}  {installed:<9}  {:>8}  {}",
+            status.model.as_str(),
+            berber_core::paths::human_bytes(status.file.size),
+            status.file.name
+        );
+    }
+    println!("* selected; change with `berber config set whisper_model <name>`");
+    println!("runs on: {}", transcript::backend());
 }
 
 fn print_tools(tools: &Tools) {

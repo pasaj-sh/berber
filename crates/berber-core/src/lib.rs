@@ -5,6 +5,7 @@ mod text_enum;
 
 pub mod chat;
 mod error;
+pub mod models;
 pub mod paths;
 pub mod pipeline;
 pub mod platform;
@@ -12,8 +13,10 @@ pub mod settings;
 pub mod source;
 pub mod store;
 pub mod tools;
+pub mod transcript;
 
 pub use error::{Error, Result};
+pub use models::Models;
 pub use paths::Paths;
 pub use pipeline::{Pipeline, Worker};
 pub use settings::Settings;

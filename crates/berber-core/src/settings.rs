@@ -52,12 +52,22 @@ pub struct Settings {
     pub profile: Profile,
     pub whisper_model: WhisperModel,
     pub llm: Llm,
+    /// The streamer's own names, projects and in-jokes, so speech recognition spells them right.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub vocabulary: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_dir: Option<PathBuf>,
 }
 
 impl Settings {
-    pub const KEYS: &[&str] = &["language", "profile", "whisper_model", "llm", "output_dir"];
+    pub const KEYS: &[&str] = &[
+        "language",
+        "profile",
+        "whisper_model",
+        "llm",
+        "vocabulary",
+        "output_dir",
+    ];
 
     pub fn load(path: &Path) -> Result<Self> {
         let text = match fs::read_to_string(path) {
@@ -96,12 +106,14 @@ impl Settings {
             "profile" => self.profile.to_string(),
             "whisper_model" => self.whisper_model.to_string(),
             "llm" => self.llm.to_string(),
+            "vocabulary" => self.vocabulary.join(", "),
             "output_dir" => self.resolved_output_dir().display().to_string(),
             _ => return Err(Error::UnknownSetting(key.to_string())),
         })
     }
 
-    /// An empty `output_dir` value resets it to the default.
+    /// An empty `output_dir` value resets it to the default. `vocabulary` is a comma-separated
+    /// list.
     pub fn set(&mut self, key: &str, value: &str) -> Result<()> {
         match key {
             "language" => {
@@ -119,6 +131,14 @@ impl Settings {
                 )?
             }
             "llm" => self.llm = parse_value("llm", value, Llm::parse, Llm::NAMES)?,
+            "vocabulary" => {
+                self.vocabulary = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|word| !word.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
             "output_dir" if value.is_empty() => self.output_dir = None,
             "output_dir" => {
                 self.output_dir = Some(std::path::absolute(value).map_err(Error::io(value))?)
@@ -169,18 +189,28 @@ mod tests {
         settings.set("whisper_model", "best").unwrap();
         settings.set("llm", "api_key").unwrap();
         settings.set("output_dir", "/tmp/shorts").unwrap();
+        settings
+            .set("vocabulary", " somestreamer, projeadi ,, botadi ")
+            .unwrap();
         settings.save(&path).unwrap();
 
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("profile = \"just_chatting\""), "{text}");
+        assert!(
+            text.contains("vocabulary = [\"somestreamer\", \"projeadi\", \"botadi\"]"),
+            "{text}"
+        );
 
         let loaded = Settings::load(&path).unwrap();
         assert_eq!(loaded, settings);
         assert_eq!(loaded.get("output_dir").unwrap(), "/tmp/shorts");
+        assert_eq!(loaded.get("vocabulary").unwrap(), "somestreamer, projeadi, botadi");
 
         let mut reset = loaded;
         reset.set("output_dir", "").unwrap();
+        reset.set("vocabulary", "").unwrap();
         assert_eq!(reset.output_dir, None);
+        assert!(reset.vocabulary.is_empty());
     }
 
     #[test]

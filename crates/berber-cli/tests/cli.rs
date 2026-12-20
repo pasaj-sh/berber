@@ -174,7 +174,11 @@ fn run_and_status_without_tools() {
         .skip(1)
         .map(|l| l.split_whitespace().next().unwrap())
         .collect();
-    assert_eq!(stages, ["metadata", "video", "chat", "audio"], "{status}");
+    assert_eq!(
+        stages,
+        ["metadata", "video", "chat", "audio", "transcript"],
+        "{status}"
+    );
     for stage in &lines[lines.len() - 3..] {
         let words: Vec<&str> = stage.split_whitespace().collect();
         assert_eq!(words[1..], ["pending", "0%"], "{status}");
@@ -263,7 +267,20 @@ fn local_file_runs_through_every_stage() {
     assert!(made.success());
 
     stdout(home, &["add", video.to_str().unwrap()]);
-    let out = stdout(home, &["run"]);
+    let output = berber(home)
+        .args(["run"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let out = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        out.contains(
+            "#1 transcript failed: the balanced speech model is not installed; \
+             run `berber models install`\n"
+        ),
+        "{out}"
+    );
     for stage in ["metadata", "video", "chat", "audio"] {
         assert!(out.contains(&format!("#1 {stage} done\n")), "{out}");
     }
@@ -278,4 +295,91 @@ fn local_file_runs_through_every_stage() {
     assert_eq!(stdout(home, &["chat", "1"]), "#1 has no chat\n");
     assert!(home.join("data/streams/1/audio.wav").is_file());
     assert!(!home.join("data/streams/1/source.mp4").exists());
+}
+
+#[test]
+fn models_without_any_installed() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let out = stdout(home, &["models"]);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "  MODEL     STATUS         SIZE  FILE", "{out}");
+    let rows: Vec<Vec<&str>> = lines[1..4]
+        .iter()
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(rows[0][..2], ["fast", "missing"], "{out}");
+    assert_eq!(rows[1][..3], ["*", "balanced", "missing"], "{out}");
+    assert_eq!(rows[2][..2], ["best", "missing"], "{out}");
+    assert!(out.contains("ggml-large-v3-turbo-q8_0.bin"), "{out}");
+    assert!(lines[5].starts_with("runs on: "), "{out}");
+    assert!(home.join("data/models").is_dir());
+
+    stdout(home, &["config", "set", "whisper_model", "fast"]);
+    assert!(stdout(home, &["models"]).contains("* fast"));
+    let err = stderr_of_failure(home, &["models", "install", "huge"]);
+    assert!(
+        err.contains("expected one of: fast, balanced, best"),
+        "{err}"
+    );
+}
+
+#[test]
+fn transcript_lines() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let err = stderr_of_failure(home, &["transcript", "1"]);
+    assert!(err.contains("no stream #1"), "{err}");
+
+    stdout(home, &["add", "https://www.twitch.tv/videos/1234567890"]);
+    let err = stderr_of_failure(home, &["transcript", "1"]);
+    assert!(
+        err.contains("#1 has no transcript yet; run `berber run 1`"),
+        "{err}"
+    );
+
+    let dir = home.join("data/streams/1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let segment = |start: f64, end: f64, lang: &str, text: &str| {
+        format!(
+            r#"{{"start":{start},"end":{end},"lang":"{lang}","text":"{text}","words":[{{"start":{start},"end":{end},"word":"{text}","prob":0.9}}]}}"#
+        ) + "\n"
+    };
+    std::fs::write(
+        dir.join("transcript.jsonl"),
+        segment(12.4, 15.0, "en", "Hello chat.")
+            + &segment(3599.0, 3601.5, "tr", "Claude Code'a geçtik.")
+            + &segment(3605.2, 3607.0, "tr", "Evet.")
+            + &segment(7300.0, 7301.0, "tr", "Son."),
+    )
+    .unwrap();
+    assert_eq!(
+        stdout(home, &["transcript", "1", "--limit", "1"]),
+        "0:00:12  Hello chat.\n",
+        "no tags without the meta file"
+    );
+    std::fs::write(
+        dir.join("transcript.meta.json"),
+        r#"{"model":"balanced","model_file":"ggml-large-v3-turbo-q8_0.bin","primary":"tr",
+            "languages":{"en":2.6,"tr":5.5},"duration_s":7301.0,"backend":"cpu",
+            "created_at":"2026-12-20T14:00:00Z"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        stdout(home, &["transcript", "1", "--limit", "1"]),
+        "0:00:12  [en] Hello chat.\n"
+    );
+    assert_eq!(
+        stdout(
+            home,
+            &["transcript", "1", "--from", "1:00:00", "--limit", "2"]
+        ),
+        "0:59:59  Claude Code'a geçtik.\n1:00:05  Evet.\n"
+    );
+    assert_eq!(
+        stdout(home, &["transcript", "1", "--from", "60:03"]),
+        "1:00:05  Evet.\n2:01:40  Son.\n"
+    );
+    let err = stderr_of_failure(home, &["transcript", "1", "--from", "an hour"]);
+    assert!(err.contains("not a time like 1:02:30"), "{err}");
 }

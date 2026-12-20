@@ -15,6 +15,7 @@ use crate::{Error, Paths, Result, Settings, Store, Tool, Tools};
 mod audio;
 mod chat;
 mod metadata;
+mod transcript;
 mod video;
 mod worker;
 
@@ -22,6 +23,7 @@ pub(crate) use audio::AUDIO_BYTES_PER_SECOND;
 pub use audio::Audio;
 pub use chat::Chat;
 pub use metadata::Metadata;
+pub use transcript::Transcript;
 pub use video::Video;
 pub use worker::Worker;
 
@@ -101,6 +103,10 @@ impl Cancel {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
+
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.0
+    }
 }
 
 /// What a stage may use besides the stream itself.
@@ -123,6 +129,7 @@ impl Pipeline {
             Box::new(Video),
             Box::new(Chat),
             Box::new(Audio),
+            Box::new(Transcript),
         ])
     }
 
@@ -278,6 +285,11 @@ impl StageContext<'_> {
 
     pub fn cancelled(&self) -> bool {
         self.cancel.is_cancelled()
+    }
+
+    /// A handle that sees this stage's cancellation from other threads.
+    pub fn cancel_flag(&self) -> Cancel {
+        self.cancel.clone()
     }
 
     pub fn check_cancelled(&self) -> Result<()> {
@@ -892,7 +904,16 @@ mod tests {
 
         let source = Source::parse(video.to_str().unwrap()).unwrap();
         let id = h.store.add_stream(&source).unwrap().stream.id;
-        let pipeline = Pipeline::standard();
+        assert_eq!(
+            Pipeline::standard().stage_names(),
+            ["metadata", "video", "chat", "audio", "transcript"]
+        );
+        let pipeline = Pipeline::new(vec![
+            Box::new(Metadata),
+            Box::new(Video),
+            Box::new(Chat),
+            Box::new(Audio),
+        ]);
         let (outcome, events) = h.run(&pipeline, id, &Cancel::default());
         assert_eq!(outcome, Outcome::Done, "{events:?}");
         assert!(events.contains(&Event::Progress {
