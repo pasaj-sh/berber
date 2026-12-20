@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+cuda = ["berber-core/cuda"]
+vulkan = ["berber-core/vulkan"]
+metal = ["berber-core/metal"]
+
 [dependencies]
 anyhow.workspace = true
 async-channel = "2.5.0"

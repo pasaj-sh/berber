@@ -27,6 +27,7 @@ struct State {
 
 impl Worker {
     /// Opens its own database connection and puts work left `running` by an earlier crash back to `pending`.
+    /// Settings are read again for each stream, so changes saved meanwhile apply to the next one.
     pub fn spawn(paths: Paths, pipeline: Pipeline) -> Result<(Self, Receiver<Event>)> {
         let (events, receiver) = mpsc::channel();
         let shared = Arc::new(Shared {
@@ -42,10 +43,10 @@ impl Worker {
                     let store = Store::open(&paths.db_path())?;
                     store.reset_running()?;
                     let tools = Tools::new(&paths)?;
-                    let settings = Settings::load(&paths.config_path())?;
-                    Ok((store, tools, settings))
+                    Settings::load(&paths.config_path())?;
+                    Ok((store, tools))
                 };
-                let (store, tools, settings) = match setup() {
+                let (store, tools) = match setup() {
                     Ok(setup) => setup,
                     Err(err) => {
                         let _ = ready_tx.send(Err(err));
@@ -53,13 +54,7 @@ impl Worker {
                     }
                 };
                 let _ = ready_tx.send(Ok(()));
-                let env = Env {
-                    store: &store,
-                    paths: &paths,
-                    tools: &tools,
-                    settings: &settings,
-                };
-                work(&shared, &pipeline, env);
+                work(&shared, &pipeline, &store, &paths, &tools);
             }
         });
         match ready_rx.recv() {
@@ -139,7 +134,7 @@ impl Drop for Worker {
     }
 }
 
-fn work(shared: &Shared, pipeline: &Pipeline, env: Env<'_>) {
+fn work(shared: &Shared, pipeline: &Pipeline, store: &Store, paths: &Paths, tools: &Tools) {
     loop {
         let (stream_id, cancel) = {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -158,7 +153,16 @@ fn work(shared: &Shared, pipeline: &Pipeline, env: Env<'_>) {
         let mut send = |event| {
             let _ = shared.events.send(event);
         };
-        if let Err(err) = pipeline.run_stream(env, stream_id, &cancel, &mut send) {
+        let run = Settings::load(&paths.config_path()).and_then(|settings| {
+            let env = Env {
+                store,
+                paths,
+                tools,
+                settings: &settings,
+            };
+            pipeline.run_stream(env, stream_id, &cancel, &mut send)
+        });
+        if let Err(err) = run {
             send(Event::StreamFailed {
                 stream_id,
                 stage: None,
@@ -368,6 +372,37 @@ mod tests {
             StreamStatus::Queued
         );
         worker.shutdown();
+    }
+
+    #[test]
+    fn each_stream_runs_with_the_settings_saved_before_it_starts() {
+        let (_home, paths, ids) = setup(2);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let pipeline = Pipeline::new(vec![fake("a", &log, move |ctx| {
+            record.lock().unwrap().push(ctx.settings().profile);
+            Ok(())
+        })]);
+        let (worker, events) = Worker::spawn(paths.clone(), pipeline).unwrap();
+        let finish = |id| {
+            worker.enqueue(id);
+            while !next(&events).is_terminal() {}
+        };
+
+        finish(ids[0]);
+        let mut settings = Settings::default();
+        settings.profile = crate::settings::Profile::Gaming;
+        settings.save(&paths.config_path()).unwrap();
+        finish(ids[1]);
+        worker.shutdown();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                crate::settings::Profile::Software,
+                crate::settings::Profile::Gaming
+            ]
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use berber_core::framing::Layout;
 use berber_core::learn::Lesson;
-use berber_core::settings::{Language, Llm, Profile};
+use berber_core::settings::{Language, Llm, LlmModel, Profile, WhisperModel};
 use berber_core::store::{RejectReason, ShortStatus};
 use berber_core::{ErrorKind, Message};
 
@@ -134,6 +134,88 @@ keys! {
         "1–6 pick a reason   ·   Enter reject   ·   Esc cancel";
     ClaudeCode => "Claude Code", "Claude Code";
     ApiKey => "API anahtarı", "API key";
+
+    NavProcessing => "İşleniyor", "Processing";
+    Elapsed => "Geçen süre", "Elapsed";
+    StageWaiting => "bekliyor", "waiting";
+    StageDone => "bitti", "done";
+    StageFailed => "hata", "failed";
+    StageStopped => "durduruldu", "stopped";
+    Stop => "Durdur", "Stop";
+    Resume => "Devam et", "Continue";
+    StatusStopped => "Durduruldu", "Stopped";
+    Ready => "Hazır olanlar", "Ready";
+    ShortsAppearHere => "Shortlar kesildikçe burada görünür.", "Shorts show up here as they are cut.";
+    NoShortsMade => "Bu yayından yeterince yüksek puan alan short çıkmadı.",
+        "No short from this stream scored high enough.";
+    NextRendering => "Sıradaki render ediliyor…", "Rendering the next one…";
+    NotRenderedYet => "render bekliyor", "not rendered yet";
+    StartReview => "İncelemeye başla", "Start reviewing";
+    StartReviewHint => "İşlem bitmesini beklemeden hazır olanlara karar verebilirsin.",
+        "You can decide on the ready ones without waiting for the rest.";
+    GoToReview => "İncelemeye geç", "Go to review";
+    GoToReviewHint => "Bütün shortlar hazır.", "Every short is ready.";
+    WorkerOff => "Arka plan işleyicisi çalışmıyor.", "The background worker is not running.";
+
+    NavSetup => "Kurulum", "Setup";
+    SetupAgain => "Kurulumu yeniden aç", "Open setup again";
+    SetupTagline => "Yayınının berberi. Uzun yayını alır, en iyi anlarını dikey shorts olarak keser.",
+        "Your stream's barber. Takes the long VOD and trims its best moments into vertical shorts.";
+    SetupLocal => "Her şey bu bilgisayarda çalışır. Dışarı çıkan tek şey, yapay zekâya giden metin.",
+        "Everything runs on this computer. The only thing that leaves it is the text sent to the AI.";
+    StepLanguage => "Dil", "Language";
+    StepProfile => "Kanal tipi", "Channel type";
+    StepSpeech => "Konuşma tanıma", "Speech recognition";
+    StepAi => "Yapay zekâ", "AI";
+    StepReady => "Hazır", "Ready";
+    LanguageDesc => "Bu yalnızca arayüzün dili. Yayının dili otomatik algılanır, altyazılar konuşulan dilde çıkar.",
+        "This is only the app's language. Your stream's language is detected automatically, and captions come out in the spoken language.";
+    ProfileTitle => "Ne tür yayın yapıyorsun?", "What do you stream?";
+    ProfileDesc => "Berber \"iyi an\"ı buna göre arar. İstediğin zaman değiştirebilirsin.",
+        "Berber looks for a \"good moment\" based on this. You can change it any time.";
+    SpeechTitle => "Konuşma tanıma modeli", "Speech recognition model";
+    SpeechDesc => "Whisper bir kez indirilir, sonra internetsiz çalışır. İndirme arka planda sürer; sen devam edebilirsin.",
+        "Whisper downloads once, then works offline. It downloads in the background; you can keep going.";
+    Installed => "✓ İndirildi", "✓ Downloaded";
+    AiTitle => "Yapay zekâ bağlantısı", "Connect the AI";
+    AiDesc => "Anları seçmek, başlık ve açıklama yazmak için Claude kullanılır. Videon bilgisayarından çıkmaz; yalnızca transkript gider.",
+        "Claude picks the moments and writes titles and descriptions. Your video never leaves your computer; only the transcript is sent.";
+    Subscription => "Claude aboneliğim", "My Claude subscription";
+    Experimental => "deneysel", "experimental";
+    SubscriptionDesc => "Bu bilgisayardaki Claude Code ile çalışır. Ek ücret yok, aboneliğinin limitleri geçerli.",
+        "Uses Claude Code on this computer. No extra cost; your subscription's limits apply.";
+    ClaudeFound => "✓ Claude Code bulundu", "✓ Claude Code found";
+    ClaudeMissing => "Claude Code bulunamadı", "Claude Code was not found";
+    ClaudeInstallHint => "claude.com/claude-code adresinden kur, sonra terminalde `claude` yazıp giriş yap.",
+        "Install it from claude.com/claude-code, then run `claude` in a terminal and log in.";
+    KeyTitle => "Claude API anahtarı", "Claude API key";
+    KeyDesc => "Kullandığın kadar ödersin. Anahtar sistemin parola kasasında saklanır.",
+        "Pay for what you use. The key is kept in your system keychain.";
+    KeyTest => "Dene", "Test";
+    KeyChecking => "Anahtar deneniyor…", "Checking the key…";
+    KeySaved => "✓ Anahtar kaydedildi ve çalışıyor.", "✓ The key is saved and works.";
+    KeySavedUnchecked => "Anahtar kaydedildi ama denenemedi:", "The key is saved but could not be checked:";
+    KeyNotSaved => "Anahtar kaydedilmedi:", "The key was not saved:";
+    KeyStored => "✓ Kayıtlı bir anahtar var; yenisini girersen onun yerine geçer.",
+        "✓ A key is already saved; a new one replaces it.";
+    KeyFromEnv => "✓ Anahtar ANTHROPIC_API_KEY ortam değişkeninden okunuyor.",
+        "✓ The key is read from the ANTHROPIC_API_KEY environment variable.";
+    ClaudeModel => "Claude modeli", "Claude model";
+    ReadyTitle => "Hazırsın", "You're ready";
+    ReadyDesc => "İlk yayınını ekle, gerisini Berber halleder.", "Add your first stream and Berber does the rest.";
+    SummarySpeech => "Model", "Model";
+    SummaryTools => "Araçlar (ffmpeg, yt-dlp)", "Tools (ffmpeg, yt-dlp)";
+    FirstStream => "İlk yayının (isteğe bağlı)", "Your first stream (optional)";
+    FirstStreamPlaceholder => "Twitch yayın linki ya da video dosyası", "Twitch VOD link or a video file";
+    Back => "Geri", "Back";
+    Continue => "Devam", "Continue";
+    Begin => "Başla", "Start";
+    FetchReady => "hazır", "ready";
+    FetchWaiting => "Devam edince indirilir", "downloads once you continue";
+    FetchFailed => "indirilemedi", "download failed";
+    NoKeyYet => "anahtar yok", "no key yet";
+    SubscriptionShort => "Claude aboneliği", "Claude subscription";
+    NotFound => "bulunamadı", "not found";
 }
 
 pub fn t(key: K) -> &'static str {
@@ -166,6 +248,200 @@ pub fn profile_line(p: Profile) -> String {
 
 pub fn llm_line(l: Llm) -> String {
     format!("LLM: {}", llm(l))
+}
+
+pub fn stage_note(stage: &str) -> &'static str {
+    match stage {
+        "metadata" => pick(
+            "Yayının başlığı, kanalı ve süresi okunur",
+            "Reads the stream's title, channel and length",
+        ),
+        "video" => pick(
+            "Video bu bilgisayara indirilir",
+            "Downloads the video to this computer",
+        ),
+        "chat" => pick("Chat geçmişi alınır", "Fetches the chat replay"),
+        "audio" => pick(
+            "Konuşma sesi videodan ayrılır",
+            "Pulls the speech out of the video",
+        ),
+        "transcript" => pick(
+            "Whisper bu bilgisayarda çalışıyor",
+            "Whisper runs on this computer",
+        ),
+        "signals" => pick(
+            "Chat patlamaları ve yüksek sesli anlar ölçülür",
+            "Measures chat bursts and loud stretches",
+        ),
+        "moments" => pick(
+            "Claude, transkriptteki iyi anları arıyor",
+            "Claude looks for good moments in the transcript",
+        ),
+        "shorts" => pick(
+            "Her an için başlangıç ve bitiş ayarlanır, 10 üzerinden puan verilir",
+            "Each moment gets a start and an end, and a score out of 10",
+        ),
+        "framing" => pick(
+            "Yüzün ve ekranın yeri bulunur",
+            "Finds where the face and the screen are",
+        ),
+        "layout" => pick(
+            "Her short için yerleşim seçilir",
+            "Picks a layout for each short",
+        ),
+        "render" => pick(
+            "Dikey video, altyazı ve chat balonu",
+            "Vertical video, captions and chat bubble",
+        ),
+        _ => "",
+    }
+}
+
+pub fn profile_card(profile: Profile) -> (&'static str, &'static str) {
+    match profile {
+        Profile::Software => pick(
+            (
+                "Fikirler, hikâyeler, chat sorularına cevaplar",
+                "Örn. \"İlk haftamda prod'u düşürdüm\"",
+            ),
+            (
+                "Ideas, stories, answers to chat questions",
+                "e.g. \"I took prod down in my first week\"",
+            ),
+        ),
+        Profile::JustChatting => pick(
+            (
+                "Hikâyeler, tepkiler, chat ile atışmalar",
+                "Örn. bir anının en komik yeri",
+            ),
+            (
+                "Stories, reactions, banter with chat",
+                "e.g. the funniest part of a story",
+            ),
+        ),
+        Profile::Gaming => pick(
+            (
+                "Clutch anlar, fail'ler, komik tepkiler",
+                "Ses ve chat patlamalarına da bakar",
+            ),
+            (
+                "Clutches, fails, funny reactions",
+                "Also listens for loud moments and chat bursts",
+            ),
+        ),
+        Profile::Mixed => pick(
+            ("Hepsinden biraz", "Her yayında en uygun ölçüyü dener"),
+            ("A bit of everything", "Finds the right mix for each stream"),
+        ),
+    }
+}
+
+pub fn whisper_model(model: WhisperModel) -> (&'static str, &'static str) {
+    match model {
+        WhisperModel::Fast => pick(
+            ("Hızlı", "Eski ya da ekran kartı olmayan bilgisayarlar için"),
+            ("Fast", "For older computers or no graphics card"),
+        ),
+        WhisperModel::Balanced => pick(
+            (
+                "Dengeli · önerilen",
+                "Çoğu bilgisayar için en iyi hız/kalite dengesi",
+            ),
+            (
+                "Balanced · recommended",
+                "The best speed and quality for most computers",
+            ),
+        ),
+        WhisperModel::Best => pick(
+            ("En iyi", "En doğru sonuç, daha yavaş"),
+            ("Best", "Most accurate, slower"),
+        ),
+    }
+}
+
+pub fn whisper_model_name(model: WhisperModel) -> &'static str {
+    let name = whisper_model(model).0;
+    name.split(" · ").next().unwrap_or(name)
+}
+
+pub fn llm_model(model: LlmModel) -> &'static str {
+    match model {
+        LlmModel::Opus5_5 => "Opus 5.5",
+        LlmModel::Sonnet5_5 => "Sonnet 5.5",
+        LlmModel::Haiku5_5 => "Haiku 5.5",
+    }
+}
+
+/// The step 1 heading, in both languages since none is chosen yet.
+pub const LANGUAGE_HEADING: (&str, &str) = ("Dilini seç", "Choose your language");
+
+pub fn language_card(language: Language) -> (&'static str, &'static str, &'static str) {
+    match language {
+        Language::Turkish => ("Türkçe", "Arayüz Türkçe olur.", "✓ Seçildi"),
+        Language::English => ("English", "The interface will be in English.", "✓ Selected"),
+    }
+}
+
+pub const KEY_PLACEHOLDER: &str = "sk-ant-…";
+
+pub fn language(language: Language) -> &'static str {
+    language_card(language).0
+}
+
+pub fn step_of(step: usize, total: usize) -> String {
+    pick(
+        format!("Adım {step} / {total}"),
+        format!("Step {step} of {total}"),
+    )
+}
+
+/// `Downloading · 620 MB / 874 MB`
+pub fn fetching(done: u64, total: Option<u64>) -> String {
+    let bytes = berber_core::paths::human_bytes;
+    let text = match total {
+        Some(total) => format!("{} / {}", bytes(done), bytes(total)),
+        None => bytes(done),
+    };
+    pick(
+        format!("İndiriliyor · {text}"),
+        format!("Downloading · {text}"),
+    )
+}
+
+pub fn time_left(left_s: f64) -> String {
+    pick(
+        format!("~{} kaldı", seconds(left_s)),
+        format!("~{} left", seconds(left_s)),
+    )
+}
+
+pub fn fetching_short(percent: u32) -> String {
+    pick(
+        format!("iniyor %{percent}"),
+        format!("downloading {percent}%"),
+    )
+}
+
+pub fn percent(fraction: f64) -> String {
+    let percent = (fraction.clamp(0.0, 1.0) * 100.0).floor();
+    pick(format!("%{percent:.0}"), format!("{percent:.0}%"))
+}
+
+pub fn rendered_of(rendered: usize, total: usize) -> String {
+    pick(
+        format!("{total} short · {rendered} render edildi"),
+        format!("{total} shorts · {rendered} rendered"),
+    )
+}
+
+pub fn tile_meta(duration: f64, score: Option<f64>) -> String {
+    let score = score
+        .map(crate::format::score)
+        .unwrap_or_else(|| "–".into());
+    pick(
+        format!("{} · puan {score}", seconds(duration)),
+        format!("{} · score {score}", seconds(duration)),
+    )
 }
 
 pub fn layout(layout: Layout) -> &'static str {

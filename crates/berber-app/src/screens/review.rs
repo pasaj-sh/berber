@@ -243,7 +243,7 @@ impl ReviewScreen {
             .stream
             .as_ref()
             .and_then(|s| Framing::read(&self.data.paths.framing_path(s.id)).ok());
-        let profile = self.data.settings.profile;
+        let profile = self.data.settings().profile;
         self.layouts = framing
             .as_ref()
             .map(|f| f.layouts(profile))
@@ -260,6 +260,20 @@ impl ReviewScreen {
         if let Some(id) = first.or_else(|| self.shorts.first().map(|s| s.id)) {
             self.select(id, cx);
         }
+    }
+
+    pub fn open_short(&mut self, stream_id: i64, short_id: i64, cx: &mut Context<Self>) {
+        self.open(Some(stream_id), cx);
+        if self.shorts.iter().any(|s| s.id == short_id) {
+            self.filter = Filter::All;
+            self.select(short_id, cx);
+        }
+    }
+
+    pub fn relabel(&mut self, cx: &mut Context<Self>) {
+        self.reject_note.update(cx, |field, cx| {
+            field.set_placeholder(i18n::t(K::RejectNote), cx)
+        });
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -454,7 +468,7 @@ impl ReviewScreen {
         let data = self.data.clone();
         let channel = self.stream.as_ref().and_then(|s| s.channel.clone());
         let learned = || {
-            Learned::for_stream(&data.store, &data.settings, channel.as_deref())
+            Learned::for_stream(&data.store, &data.settings(), channel.as_deref())
                 .map(|l| l.lessons())
                 .unwrap_or_default()
         };
@@ -518,7 +532,7 @@ impl ReviewScreen {
     }
 
     fn shown(&self, text: &str) -> String {
-        berber_core::censor::shown(text, self.data.settings.censor)
+        berber_core::censor::shown(text, self.data.settings().censor)
     }
 
     fn list(&self, cx: &mut Context<Self>) -> impl IntoElement {

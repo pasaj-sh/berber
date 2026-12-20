@@ -35,6 +35,39 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
     None
 }
 
+#[derive(Clone, Copy)]
+enum Start {
+    Streams,
+    Review(i64),
+    /// The stream, and whether to hand it to the worker straight away.
+    Processing(i64, bool),
+    /// The setup step, counted from 1 as the walkthrough shows it.
+    Setup(usize),
+}
+
+impl Start {
+    /// `streams`, `review:3`, `processing:3`, `processing:3:start` or `setup:2`, as given in
+    /// `BERBER_START_SCREEN`.
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split(':');
+        let screen = parts.next()?;
+        let number = parts.next().map(|n| n.trim_start_matches('#'));
+        let start = match parts.next() {
+            None => false,
+            Some("start") => true,
+            Some(_) => return None,
+        };
+        let id = || number?.parse::<i64>().ok();
+        Some(match screen {
+            "streams" => Self::Streams,
+            "review" => Self::Review(id()?),
+            "processing" => Self::Processing(id()?, start),
+            "setup" | "wizard" => Self::Setup(number.map_or(Some(1), |n| n.parse().ok())?),
+            _ => return None,
+        })
+    }
+}
+
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let review = match std::env::args().nth(1) {
@@ -46,7 +79,20 @@ fn main() -> Result<()> {
         None => None,
     };
     let (data, events) = data::Data::open()?;
-    i18n::set_language(data.settings.language);
+    i18n::set_language(data.settings().language);
+    let start = match std::env::var("BERBER_START_SCREEN") {
+        Ok(text) => Start::parse(&text).ok_or_else(|| {
+            anyhow::anyhow!(
+                "BERBER_START_SCREEN takes streams, review:<stream>, processing:<stream>[:start] \
+                 or setup:<step>, not {text:?}"
+            )
+        })?,
+        Err(_) => match review {
+            Some(id) => Start::Review(id),
+            None if data.first_launch => Start::Setup(1),
+            None => Start::Streams,
+        },
+    };
 
     application().run(move |cx: &mut App| {
         let fonts = theme::FONTS.iter().map(|f| Cow::Borrowed(*f)).collect();
@@ -84,12 +130,20 @@ fn main() -> Result<()> {
             move |window, cx| {
                 let view = cx.new(|cx| {
                     let mut berber = app::Berber::new(data, events, window, cx);
-                    if let Some(id) = review {
-                        berber.review(id, window, cx);
+                    match start {
+                        Start::Streams => {}
+                        Start::Review(id) => berber.review(id, window, cx),
+                        Start::Processing(id, start) => {
+                            berber.process(id, window, cx);
+                            if start {
+                                berber.start_processing(cx);
+                            }
+                        }
+                        Start::Setup(step) => berber.setup(step.saturating_sub(1), window, cx),
                     }
                     berber
                 });
-                if review.is_none() {
+                if !matches!(start, Start::Review(_)) {
                     let focus = view.read(cx).focus_handle();
                     window.focus(&focus, cx);
                 }
@@ -100,4 +154,28 @@ fn main() -> Result<()> {
         cx.activate(true);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_screens_parse() {
+        assert!(matches!(Start::parse("streams"), Some(Start::Streams)));
+        assert!(matches!(Start::parse("review:#3"), Some(Start::Review(3))));
+        assert!(matches!(
+            Start::parse("processing:5"),
+            Some(Start::Processing(5, false))
+        ));
+        assert!(matches!(
+            Start::parse("processing:5:start"),
+            Some(Start::Processing(5, true))
+        ));
+        assert!(matches!(Start::parse("setup"), Some(Start::Setup(1))));
+        assert!(matches!(Start::parse("wizard:4"), Some(Start::Setup(4))));
+        assert!(Start::parse("processing").is_none());
+        assert!(Start::parse("processing:5:go").is_none());
+        assert!(Start::parse("elsewhere").is_none());
+    }
 }

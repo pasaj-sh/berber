@@ -1,19 +1,24 @@
 //! berber's files, database and settings, and the worker that processes streams in the
 //! background, with its events brought onto the UI thread.
 
+use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Instant;
 
 use anyhow::{Context as _, Result};
 use berber_core::pipeline::Event;
-use berber_core::{Failure, Message, Paths, Pipeline, Settings, Store, Worker};
+use berber_core::settings::Key;
+use berber_core::store::StreamStatus;
+use berber_core::{Failure, Message, Paths, Pipeline, Settings, Source, Store, Worker};
 use gpui::{Context, EventEmitter};
 
 pub struct Data {
     pub paths: Paths,
     pub store: Store,
-    pub settings: Settings,
+    settings: RefCell<Settings>,
+    pub first_launch: bool,
     pub worker: Option<Worker>,
     pub worker_error: Option<Failure>,
     pub ffmpeg: PathBuf,
@@ -26,6 +31,7 @@ impl Data {
         let paths = Paths::from_env().context("finding berber's folders")?;
         let store = Store::open(&paths.db_path())
             .with_context(|| format!("opening {}", paths.db_path().display()))?;
+        let first_launch = !paths.config_path().exists();
         let settings = Settings::load(&paths.config_path())
             .with_context(|| format!("reading {}", paths.config_path().display()))?;
         let (ffmpeg, ffprobe) = crate::player::locate(&paths);
@@ -52,7 +58,8 @@ impl Data {
         let data = Self {
             paths,
             store,
-            settings,
+            settings: RefCell::new(settings),
+            first_launch,
             worker,
             worker_error,
             ffmpeg,
@@ -61,11 +68,52 @@ impl Data {
         Ok((Rc::new(data), events))
     }
 
+    pub fn settings(&self) -> Ref<'_, Settings> {
+        self.settings.borrow()
+    }
+
+    /// Changes one setting and saves the file; the worker picks it up from the next stream.
+    pub fn set(&self, key: Key, value: &str) -> berber_core::Result<()> {
+        let mut changed = self.settings().clone();
+        changed.set_value(key, value)?;
+        changed.save(&self.paths.config_path())?;
+        *self.settings.borrow_mut() = changed;
+        Ok(())
+    }
+
+    /// Writes the settings as they are, so a later launch knows setup has been through.
+    pub fn save_settings(&self) -> berber_core::Result<()> {
+        self.settings().save(&self.paths.config_path())
+    }
+
     pub fn enqueue(&self, stream_id: i64) -> bool {
         self.worker
             .as_ref()
             .is_some_and(|worker| worker.enqueue(stream_id))
     }
+
+    pub fn cancel(&self, stream_id: i64) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.cancel(stream_id))
+    }
+
+    pub fn add_stream(&self, input: &str) -> berber_core::Result<Added> {
+        let added = self.store.add_stream(&Source::parse(input)?)?;
+        let id = added.stream.id;
+        let queued = added.stream.status != StreamStatus::Done && self.enqueue(id);
+        Ok(Added {
+            id,
+            is_new: added.is_new,
+            queued,
+        })
+    }
+}
+
+pub struct Added {
+    pub id: i64,
+    pub is_new: bool,
+    pub queued: bool,
 }
 
 /// Where a stream the worker is on has got to.
@@ -74,6 +122,19 @@ pub struct Live {
     pub stage: Option<&'static str>,
     pub fraction: f64,
     pub message: Option<Message>,
+    /// When this berber handed it to the worker or first heard of it running.
+    pub since: Instant,
+}
+
+impl Live {
+    fn new(stage: Option<&'static str>) -> Self {
+        Self {
+            stage,
+            fraction: 0.0,
+            message: None,
+            since: Instant::now(),
+        }
+    }
 }
 
 /// The worker's events as they arrive; screens subscribe to it.
@@ -104,14 +165,10 @@ impl Hub {
         let id = event.stream_id();
         match &event {
             Event::StageStarted { stage, .. } => {
-                self.live.insert(
-                    id,
-                    Live {
-                        stage: Some(stage),
-                        fraction: 0.0,
-                        message: None,
-                    },
-                );
+                let live = self.live.entry(id).or_insert_with(|| Live::new(None));
+                live.stage = Some(stage);
+                live.fraction = 0.0;
+                live.message = None;
             }
             Event::Progress {
                 stage,
@@ -119,11 +176,10 @@ impl Hub {
                 message,
                 ..
             } => {
-                let live = self.live.entry(id).or_insert(Live {
-                    stage: Some(stage),
-                    fraction: 0.0,
-                    message: None,
-                });
+                let live = self
+                    .live
+                    .entry(id)
+                    .or_insert_with(|| Live::new(Some(stage)));
                 live.stage = Some(stage);
                 live.fraction = *fraction;
                 if message.is_some() {
@@ -145,11 +201,9 @@ impl Hub {
 
     /// Marks a stream as handed to the worker, before its first event.
     pub fn queued(&mut self, stream_id: i64, cx: &mut Context<Self>) {
-        self.live.entry(stream_id).or_insert(Live {
-            stage: None,
-            fraction: 0.0,
-            message: None,
-        });
+        self.live
+            .entry(stream_id)
+            .or_insert_with(|| Live::new(None));
         cx.notify();
     }
 }

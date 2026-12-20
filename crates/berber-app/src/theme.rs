@@ -60,6 +60,10 @@ pub const AMBER_BG: u32 = 0x2A1F08;
 pub const AMBER_LINE: u32 = 0x6B4A10;
 pub const GREEN_BG: u32 = 0x10240A;
 pub const RED_BG: u32 = 0x2A1212;
+/// The "experimental" tag.
+pub const TAG: u32 = 0xE0AF68;
+pub const TAG_LINE: u32 = 0x5A4520;
+pub const DISABLED: u32 = 0x55555E;
 
 pub const THUMB_TOP: u32 = 0x1D1E2A;
 pub const THUMB_BOTTOM: u32 = 0x2B2533;

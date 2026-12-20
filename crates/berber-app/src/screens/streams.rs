@@ -18,6 +18,7 @@ use crate::theme::{self, c};
 
 pub enum StreamsEvent {
     OpenReview(i64),
+    OpenProcessing(i64),
     /// Streams or their shorts changed.
     Changed,
 }
@@ -134,8 +135,7 @@ impl StreamsScreen {
     }
 
     fn add(&mut self, input: &str, cx: &mut Context<Self>) -> bool {
-        let added = Source::parse(input).and_then(|source| self.data.store.add_stream(&source));
-        let added = match added {
+        let added = match self.data.add_stream(input) {
             Ok(added) => added,
             Err(err) => {
                 self.notice = Some((i18n::error(err.kind()).into(), true));
@@ -143,8 +143,8 @@ impl StreamsScreen {
                 return false;
             }
         };
-        let id = added.stream.id;
-        if added.stream.status != StreamStatus::Done && self.data.enqueue(id) {
+        let id = added.id;
+        if added.queued {
             self.hub.update(cx, |hub, cx| hub.queued(id, cx));
         }
         self.notice = Some(if added.is_new {
@@ -154,6 +154,9 @@ impl StreamsScreen {
         });
         self.reload(cx);
         cx.emit(StreamsEvent::Changed);
+        if added.queued {
+            cx.emit(StreamsEvent::OpenProcessing(id));
+        }
         true
     }
 
@@ -161,7 +164,14 @@ impl StreamsScreen {
         if self.data.enqueue(id) {
             self.hub.update(cx, |hub, cx| hub.queued(id, cx));
         }
+        cx.emit(StreamsEvent::OpenProcessing(id));
         cx.notify();
+    }
+
+    pub fn relabel(&mut self, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(i18n::t(K::AddPlaceholder), cx)
+        });
     }
 
     fn choose_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -284,19 +294,7 @@ impl StreamsScreen {
                         )
                         .child(div().text_color(c(theme::MUTED)).truncate().child(meta)),
                 )
-                .child(
-                    div()
-                        .h(px(6.))
-                        .rounded(px(3.))
-                        .bg(c(theme::LINE_TABLE))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(relative(fraction.clamp(0.0, 1.0) as f32))
-                                .bg(c(theme::PURPLE)),
-                        ),
-                )
+                .child(crate::components::progress_bar(fraction, theme::PURPLE, 6.))
                 .into_any_element();
         }
         if live.is_some() {
@@ -399,7 +397,7 @@ impl StreamsScreen {
     fn row(&self, row: &Row, last: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let stream = &row.stream;
         let id = stream.id;
-        let censor = self.data.settings.censor;
+        let censor = self.data.settings().censor;
         let title = stream
             .title
             .as_deref()
@@ -420,18 +418,23 @@ impl StreamsScreen {
                 (i18n::t(K::SourceFile), theme::BODY)
             }
         };
-        let reviewable = row.counts.total() > 0;
+        let live = self.hub.read(cx).live(id).is_some();
+        let reviewable = !live && stream.status == StreamStatus::Done && row.counts.total() > 0;
         let status = self.status(row, cx);
         div()
             .id(("stream", id as u64))
             .flex()
             .items_center()
             .when(!last, |r| r.border_b_1().border_color(c(theme::LINE)))
-            .when(reviewable, |r| {
-                r.cursor_pointer()
-                    .hover(|s| s.bg(c(0x16161B)))
-                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(StreamsEvent::OpenReview(id))))
-            })
+            .cursor_pointer()
+            .hover(|s| s.bg(c(0x16161B)))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(if reviewable {
+                    StreamsEvent::OpenReview(id)
+                } else {
+                    StreamsEvent::OpenProcessing(id)
+                })
+            }))
             .child(
                 cell(0.44)
                     .gap(px(12.))

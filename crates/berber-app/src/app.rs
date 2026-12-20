@@ -2,12 +2,15 @@ use std::rc::Rc;
 
 use gpui::{Context, Entity, FocusHandle, Focusable, Subscription, Window, div, prelude::*, px};
 
+use crate::components::button::{Button, Kind};
 use crate::components::frame;
 use crate::components::sidebar::Sidebar;
 use crate::components::title_bar::{self, TitleBar};
 use crate::data::{Data, Hub};
-use crate::i18n;
+use crate::i18n::{self, K};
+use crate::screens::processing::{ProcessingEvent, ProcessingScreen};
 use crate::screens::review::{ReviewEvent, ReviewScreen};
+use crate::screens::setup::{SetupEvent, SetupScreen};
 use crate::screens::streams::{StreamsEvent, StreamsScreen};
 use crate::screens::{self, Screen};
 use crate::theme::{self, c};
@@ -17,7 +20,9 @@ pub struct Berber {
     data: Rc<Data>,
     screen: Screen,
     streams: Entity<StreamsScreen>,
+    processing: Entity<ProcessingScreen>,
     review: Entity<ReviewScreen>,
+    setup: Entity<SetupScreen>,
     title_bar: Entity<TitleBar>,
     pending: usize,
     focus: FocusHandle,
@@ -39,11 +44,44 @@ impl Berber {
             hub
         });
         let streams = cx.new(|cx| StreamsScreen::new(data.clone(), hub.clone(), window, cx));
+        let processing = cx.new(|cx| ProcessingScreen::new(data.clone(), hub.clone(), cx));
         let review = cx.new(|cx| ReviewScreen::new(data.clone(), hub.clone(), window, cx));
+        let setup = cx.new(|cx| SetupScreen::new(data.clone(), hub.clone(), window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&streams, window, |this, _, event, window, cx| match event {
                 StreamsEvent::OpenReview(id) => this.review(*id, window, cx),
+                StreamsEvent::OpenProcessing(id) => this.process(*id, window, cx),
                 StreamsEvent::Changed => this.count_pending(cx),
+            }),
+            cx.subscribe_in(
+                &processing,
+                window,
+                |this, _, event, window, cx| match event {
+                    ProcessingEvent::OpenStreams => this.navigate(Screen::Streams, window, cx),
+                    ProcessingEvent::OpenReview {
+                        stream_id,
+                        short_id: Some(short_id),
+                    } => {
+                        this.review.update(cx, |review, cx| {
+                            review.open_short(*stream_id, *short_id, cx)
+                        });
+                        this.navigate(Screen::Review, window, cx);
+                    }
+                    ProcessingEvent::OpenReview {
+                        stream_id,
+                        short_id: None,
+                    } => this.review(*stream_id, window, cx),
+                    ProcessingEvent::Changed => {
+                        this.count_pending(cx);
+                        this.streams.update(cx, |streams, cx| streams.reload(cx));
+                    }
+                },
+            ),
+            cx.subscribe_in(&setup, window, |this, _, event, window, cx| match event {
+                SetupEvent::LanguageChanged => this.relabel(window, cx),
+                SetupEvent::SettingsChanged => cx.notify(),
+                SetupEvent::Finished(Some(id)) => this.process(*id, window, cx),
+                SetupEvent::Finished(None) => this.navigate(Screen::Streams, window, cx),
             }),
             cx.subscribe_in(&review, window, |this, _, event, window, cx| match event {
                 ReviewEvent::Changed => {
@@ -57,7 +95,9 @@ impl Berber {
             data,
             screen: Screen::Streams,
             streams,
+            processing,
             review,
+            setup,
             title_bar: cx.new(|cx| TitleBar::new(Screen::Streams, cx)),
             pending: 0,
             focus: cx.focus_handle(),
@@ -78,6 +118,39 @@ impl Berber {
         self.navigate(Screen::Review, window, cx);
     }
 
+    pub fn process(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.processing
+            .update(cx, |processing, cx| processing.open(id, cx));
+        self.navigate(Screen::Processing, window, cx);
+    }
+
+    pub fn start_processing(&mut self, cx: &mut Context<Self>) {
+        self.processing
+            .update(cx, |processing, cx| processing.start(cx));
+    }
+
+    pub fn setup(&mut self, step: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.setup.update(cx, |setup, cx| setup.open(step, cx));
+        self.navigate(Screen::Setup, window, cx);
+    }
+
+    fn relabel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.streams.update(cx, |streams, cx| streams.relabel(cx));
+        self.review.update(cx, |review, cx| review.relabel(cx));
+        self.title_bar.update(cx, |_, cx| cx.notify());
+        self.set_title(window);
+        window.refresh();
+        cx.notify();
+    }
+
+    fn set_title(&self, window: &mut Window) {
+        window.set_window_title(&format!(
+            "{} · {}",
+            i18n::t(i18n::K::AppTitle),
+            self.screen.label()
+        ));
+    }
+
     fn count_pending(&mut self, cx: &mut Context<Self>) {
         let store = &self.data.store;
         self.pending = store
@@ -94,14 +167,14 @@ impl Berber {
         if self.screen == Screen::Review && screen != Screen::Review {
             self.review.update(cx, |review, cx| review.pause(cx));
         }
+        if self.screen == Screen::Processing && screen != Screen::Processing {
+            self.processing
+                .update(cx, |processing, _| processing.leave());
+        }
         self.screen = screen;
         self.title_bar
             .update(cx, |bar, cx| bar.set_screen(screen, cx));
-        window.set_window_title(&format!(
-            "{} · {}",
-            i18n::t(i18n::K::AppTitle),
-            screen.label()
-        ));
+        self.set_title(window);
         match screen {
             Screen::Review => {
                 self.review.update(cx, |review, cx| {
@@ -120,14 +193,30 @@ impl Berber {
 
 impl Render for Berber {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let settings = &self.data.settings;
-        let footer = [
-            i18n::profile_line(settings.profile).into(),
-            i18n::llm_line(settings.llm).into(),
-        ];
+        if self.screen == Screen::Setup {
+            let body = self.root(window).child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .when(frame::draws_title_bar(window), |body| {
+                        body.child(self.title_bar.clone())
+                    })
+                    .child(div().flex_1().min_h_0().flex().child(self.setup.clone())),
+            );
+            return frame::frame(body, window);
+        }
+        let footer = {
+            let settings = self.data.settings();
+            [
+                i18n::profile_line(settings.profile).into(),
+                i18n::llm_line(settings.llm).into(),
+            ]
+        };
         let view = cx.entity().downgrade();
         let sidebar = Sidebar::new(
-            self.screen,
+            self.screen.in_sidebar(),
             self.pending,
             footer,
             move |screen, window, cx| {
@@ -144,11 +233,55 @@ impl Render for Berber {
         };
         let content = match self.screen {
             Screen::Streams => self.streams.clone().into_any_element(),
+            Screen::Processing => self.processing.clone().into_any_element(),
             Screen::Review => self.review.clone().into_any_element(),
+            Screen::Settings => screens::coming_soon(Screen::Settings)
+                .child(
+                    div().child(
+                        Button::new("setup-again", i18n::t(K::SetupAgain), Kind::Outline)
+                            .small()
+                            .on_click(cx.listener(|this, _, window, cx| this.setup(0, window, cx))),
+                    ),
+                )
+                .into_any_element(),
             other => screens::coming_soon(other).into_any_element(),
         };
+        let body = self.root(window).child(if title_row {
+            div().flex_1().min_h_0().flex().child(sidebar).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.title_bar.clone())
+                    .child(div().flex_1().min_h_0().flex().child(content)),
+            )
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .when(frame::draws_title_bar(window), |body| {
+                    body.child(self.title_bar.clone())
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .child(sidebar)
+                        .child(content),
+                )
+        });
+        frame::frame(body, window)
+    }
+}
+
+impl Berber {
+    fn root(&self, window: &Window) -> gpui::Stateful<gpui::Div> {
         let radii = frame::radii(window);
-        let body = div()
+        div()
             .id("berber")
             .track_focus(&self.focus)
             .on_action(|_: &title_bar::FocusNext, window, cx| window.focus_next(cx))
@@ -164,34 +297,5 @@ impl Render for Berber {
             .text_color(c(theme::TEXT))
             .font_family(theme::UI_FONT)
             .text_size(px(14.))
-            .child(if title_row {
-                div().flex_1().min_h_0().flex().child(sidebar).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(self.title_bar.clone())
-                        .child(div().flex_1().min_h_0().flex().child(content)),
-                )
-            } else {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .when(frame::draws_title_bar(window), |body| {
-                        body.child(self.title_bar.clone())
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .child(sidebar)
-                            .child(content),
-                    )
-            });
-        frame::frame(body, window)
     }
 }

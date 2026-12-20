@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 use gpui::{
@@ -85,6 +86,7 @@ pub struct TextField {
     content: String,
     placeholder: SharedString,
     multiline: bool,
+    masked: bool,
     rows: usize,
     selected: Range<usize>,
     reversed: bool,
@@ -179,6 +181,7 @@ impl TextField {
             content: String::new(),
             placeholder: placeholder.into(),
             multiline: false,
+            masked: false,
             rows: 1,
             selected: 0..0,
             reversed: false,
@@ -197,8 +200,31 @@ impl TextField {
         self
     }
 
+    /// One star per byte, so positions in the shown text stay valid in the content.
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
+    fn shown(&self) -> Cow<'_, str> {
+        if self.masked {
+            Cow::Owned("*".repeat(self.content.len()))
+        } else {
+            Cow::Borrowed(&self.content)
+        }
     }
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -282,7 +308,7 @@ impl TextField {
 
     fn vertical(&mut self, rows: f32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(layout) = &self.layout else { return };
-        if !self.multiline || layout.text != self.content {
+        if !self.multiline || layout.text != self.shown() {
             return;
         }
         let at = layout.position(self.cursor());
@@ -364,7 +390,7 @@ impl TextField {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() {
+        if !self.selected.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected.clone()].to_string(),
             ));
@@ -372,7 +398,7 @@ impl TextField {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected.is_empty() {
+        if !self.selected.is_empty() && !self.masked {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected.clone()].to_string(),
             ));
@@ -426,7 +452,7 @@ impl TextField {
         let (Some(bounds), Some(layout)) = (self.bounds, self.layout.as_ref()) else {
             return self.content.len();
         };
-        if layout.text != self.content || self.content.is_empty() {
+        if layout.text != self.shown() || self.content.is_empty() {
             return self.content.len();
         }
         let local = position - bounds.origin + self.scroll;
@@ -592,7 +618,7 @@ impl EntityInputHandler for TextField {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let layout = self.layout.as_ref()?;
-        if layout.text != self.content {
+        if layout.text != self.shown() {
             return None;
         }
         let range = self.range_utf8(&range);
@@ -612,7 +638,7 @@ impl EntityInputHandler for TextField {
         _: &mut Context<Self>,
     ) -> Option<usize> {
         let layout = self.layout.as_ref()?;
-        if layout.text != self.content {
+        if layout.text != self.shown() {
             return None;
         }
         let bounds = self.bounds?;
@@ -674,7 +700,7 @@ impl Element for TextElement {
         let (text, color) = if empty {
             (field.placeholder.to_string(), c(theme::FAINT).into())
         } else {
-            (field.content.clone(), style.color)
+            (field.shown().into_owned(), style.color)
         };
         let run = TextRun {
             len: text.len(),

@@ -1,4 +1,6 @@
+pub mod processing;
 pub mod review;
+pub mod setup;
 pub mod streams;
 
 use gpui::{FontWeight, IntoElement, ParentElement, Styled, div, px};
@@ -9,36 +11,50 @@ use crate::theme::{self, c};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Streams,
+    Processing,
     Review,
     Approved,
     Brand,
     Settings,
+    Setup,
 }
 
 impl Screen {
     pub fn label(self) -> &'static str {
         i18n::t(match self {
             Self::Streams => K::NavStreams,
+            Self::Processing => K::NavProcessing,
             Self::Review => K::NavReview,
             Self::Approved => K::NavApproved,
             Self::Brand => K::NavBrand,
             Self::Settings => K::NavSettings,
+            Self::Setup => K::NavSetup,
         })
     }
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Streams => "nav-streams",
+            Self::Processing => "nav-processing",
             Self::Review => "nav-review",
             Self::Approved => "nav-approved",
             Self::Brand => "nav-brand",
             Self::Settings => "nav-settings",
+            Self::Setup => "nav-setup",
+        }
+    }
+
+    /// The sidebar entry lit while this screen is shown.
+    pub fn in_sidebar(self) -> Self {
+        match self {
+            Self::Processing => Self::Streams,
+            other => other,
         }
     }
 }
 
 /// A screen that is not built yet.
-pub fn coming_soon(screen: Screen) -> impl IntoElement {
+pub fn coming_soon(screen: Screen) -> gpui::Div {
     div()
         .flex_1()
         .h_full()
@@ -75,12 +91,12 @@ pub fn coming_soon(screen: Screen) -> impl IntoElement {
 }
 
 /// A screen's big title.
-pub fn heading(text: &'static str) -> impl IntoElement {
+pub fn heading(text: impl Into<gpui::SharedString>) -> impl IntoElement {
     div()
         .font_family(theme::HEADING_FONT)
         .font_weight(FontWeight::EXTRA_BOLD)
         .text_size(px(34.))
         .line_height(px(40.))
         .text_color(c(theme::TEXT))
-        .child(text)
+        .child(text.into())
 }
