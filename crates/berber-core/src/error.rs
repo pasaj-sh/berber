@@ -124,6 +124,31 @@ pub enum Error {
     },
     #[error(transparent)]
     Llm(#[from] crate::llm::LlmError),
+    #[error("face detection: {0}")]
+    Faces(String),
+    #[error("{path}: {source}")]
+    EditFile {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[error("{path} is edit version {found}, newer than this berber supports ({supported})")]
+    EditTooNew {
+        path: PathBuf,
+        found: u32,
+        supported: u32,
+    },
+    #[error("invalid edit: {0}")]
+    InvalidEdit(String),
+    #[error("#{stream_id} has no short {position}")]
+    ShortNotFound { stream_id: i64, position: i64 },
+    #[error(
+        "short {position} of #{stream_id} is not rendered yet; run `berber render {stream_id} {position}`"
+    )]
+    NotRendered { stream_id: i64, position: i64 },
+    #[error("render: {0}")]
+    Render(String),
+    #[error("ffmpeg has no H.264 encoder that works here (tried: {0})")]
+    NoEncoder(String),
     #[error("invalid tools manifest {path}: {source}")]
     ManifestParse {
         path: PathBuf,

@@ -15,8 +15,10 @@ use crate::{Error, Paths, Result, Settings, Store, Tool, Tools};
 pub mod ask;
 mod audio;
 mod chat;
+mod framing;
 mod metadata;
 mod moments;
+mod render;
 mod shorts;
 mod signals;
 mod transcript;
@@ -27,8 +29,10 @@ pub use ask::{Connect, Spend};
 pub(crate) use audio::AUDIO_BYTES_PER_SECOND;
 pub use audio::Audio;
 pub use chat::Chat;
+pub use framing::Framing;
 pub use metadata::Metadata;
 pub use moments::Moments;
+pub use render::Render;
 pub use shorts::Shorts;
 pub use signals::Signals;
 pub use transcript::Transcript;
@@ -141,6 +145,8 @@ impl Pipeline {
             Box::new(Signals),
             Box::new(Moments::default()),
             Box::new(Shorts::default()),
+            Box::new(Framing),
+            Box::new(Render::default()),
         ])
     }
 
@@ -198,6 +204,7 @@ impl Pipeline {
                 stage: name,
                 throttle: Throttle::default(),
                 on_event: &mut *on_event,
+                recorded: true,
             };
             match stage.run(&mut ctx) {
                 Ok(()) => {
@@ -231,6 +238,41 @@ impl Pipeline {
     }
 }
 
+impl Pipeline {
+    /// Runs every stage once, whatever their jobs say, without recording them as jobs or
+    /// changing the stream's status: for redoing part of a finished stream on request.
+    pub fn run_stages(
+        &self,
+        env: Env<'_>,
+        stream_id: i64,
+        cancel: &Cancel,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<()> {
+        let stream = env
+            .store
+            .stream(stream_id)?
+            .ok_or(Error::StreamNotFound(stream_id))?;
+        let stream_dir = env.paths.stream_dir(stream_id)?;
+        for stage in &self.stages {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let mut ctx = StageContext {
+                stream: stream.clone(),
+                stream_dir: stream_dir.clone(),
+                env,
+                cancel,
+                stage: stage.name(),
+                throttle: Throttle::default(),
+                on_event: &mut *on_event,
+                recorded: false,
+            };
+            stage.run(&mut ctx)?;
+        }
+        Ok(())
+    }
+}
+
 /// A cancelled stream goes back to `queued`, so the next run picks it up at the cancelled stage.
 fn cancelled(
     store: &Store,
@@ -255,6 +297,8 @@ pub struct StageContext<'a> {
     stage: &'static str,
     throttle: Throttle,
     on_event: &'a mut dyn FnMut(Event),
+    /// Whether progress is kept in the stage's job.
+    recorded: bool,
 }
 
 impl StageContext<'_> {
@@ -318,9 +362,11 @@ impl StageContext<'_> {
         if !self.throttle.admit(Instant::now(), fraction, message) {
             return Ok(());
         }
-        self.env
-            .store
-            .set_job_progress(self.stream.id, self.stage, fraction)?;
+        if self.recorded {
+            self.env
+                .store
+                .set_job_progress(self.stream.id, self.stage, fraction)?;
+        }
         (self.on_event)(Event::Progress {
             stream_id: self.stream.id,
             stage: self.stage,
@@ -928,7 +974,9 @@ mod tests {
                 "transcript",
                 "signals",
                 "moments",
-                "shorts"
+                "shorts",
+                "framing",
+                "render"
             ]
         );
         let pipeline = Pipeline::new(vec![

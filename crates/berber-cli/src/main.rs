@@ -9,7 +9,9 @@ use anyhow::{Context, Result, bail};
 use berber_core::llm::keys::{self, ApiKey, KeySource, OsKeyring, SecretStore};
 use berber_core::llm::{self, ApiProvider};
 use berber_core::moments;
-use berber_core::pipeline::{Event, ask};
+use berber_core::paths::human_bytes;
+use berber_core::pipeline::{Cancel, Env, Event, Framing, Render, ask};
+use berber_core::render::{Rendered, export};
 use berber_core::settings::{Llm as LlmKind, WhisperModel};
 use berber_core::store::{JobStatus, Short, Stream, StreamStatus};
 use berber_core::tools::UpdateOutcome;
@@ -59,6 +61,34 @@ enum Command {
         /// The short's number in the list
         #[arg(value_name = "N")]
         number: Option<i64>,
+    },
+    /// Render shorts to video: the given ones, or every pending or approved one whose edit
+    /// changed since it was last rendered
+    Render {
+        id: i64,
+        /// The shorts' numbers in the list
+        #[arg(value_name = "N")]
+        numbers: Vec<i64>,
+        /// Render even when nothing changed
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print the path of a short's edit file, writing it first if there is none
+    Edit {
+        id: i64,
+        /// The short's number in the list
+        #[arg(value_name = "N")]
+        number: i64,
+    },
+    /// Copy rendered shorts out with readable names, each with a .txt to post with it
+    Export {
+        id: i64,
+        /// The shorts' numbers in the list (default: every approved one)
+        #[arg(value_name = "N")]
+        numbers: Vec<i64>,
+        /// Where to put them (default: the output_dir setting)
+        #[arg(long, value_name = "DIR")]
+        to: Option<std::path::PathBuf>,
     },
     /// Print a stream's transcript
     Transcript {
@@ -164,6 +194,9 @@ fn run(cli: Cli) -> Result<()> {
             Some(number) => show_short(&paths, id, number),
             None => list_shorts(&paths, id),
         },
+        Command::Render { id, numbers, force } => render(&paths, id, numbers, force),
+        Command::Edit { id, number } => edit(&paths, id, number),
+        Command::Export { id, numbers, to } => export(&paths, id, &numbers, to),
         Command::Transcript { id, from, limit } => print_transcript(&paths, id, from, limit),
         Command::Remove { id } => {
             open_store(&paths)?.remove_stream(id)?;
@@ -453,6 +486,123 @@ fn status(paths: &Paths, id: i64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Runs framing (when not done yet) and then `stage` for one stream, outside its jobs.
+fn run_render_stages(paths: &Paths, id: i64, stage: Render) -> Result<()> {
+    let store = open_store(paths)?;
+    store.stream(id)?.ok_or(Error::StreamNotFound(id))?;
+    export::chosen(store.shorts(id)?, &stage.positions, id)?;
+    let tools = Tools::new(paths)?;
+    let settings = Settings::load(&paths.config_path())?;
+    let env = Env {
+        store: &store,
+        paths,
+        tools: &tools,
+        settings: &settings,
+    };
+    let cancel = Cancel::default();
+    let handle = cancel.clone();
+    ctrlc::set_handler(move || handle.cancel()).context("could not handle Ctrl-C")?;
+    let pipeline = Pipeline::new(vec![Box::new(Framing), Box::new(stage)]);
+    let mut printer = EventPrinter::default();
+    pipeline.run_stages(env, id, &cancel, &mut |event| printer.print(&event))?;
+    Ok(())
+}
+
+fn render(paths: &Paths, id: i64, numbers: Vec<i64>, force: bool) -> Result<()> {
+    let started = std::time::SystemTime::now();
+    run_render_stages(
+        paths,
+        id,
+        Render {
+            positions: numbers.clone(),
+            force,
+            edits_only: false,
+        },
+    )?;
+    let (shorts, _) = stream_shorts(paths, id)?;
+    for short in &shorts {
+        if !numbers.is_empty() && !numbers.contains(&short.position) {
+            continue;
+        }
+        let rendered_path = paths.rendered_path(id, short.position);
+        let Some(rendered) = Rendered::read(&rendered_path) else {
+            continue;
+        };
+        let fresh = std::fs::metadata(&rendered_path)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| at >= started);
+        let label = if fresh { "rendered" } else { "up to date" };
+        println!(
+            "{:>3}  {label:<10}  {:>6.1} s  {:<12}  {:>9}  {}",
+            short.position,
+            rendered.seconds,
+            rendered.encoder,
+            human_bytes(rendered.size),
+            paths.short_video_path(id, short.position).display()
+        );
+    }
+    Ok(())
+}
+
+fn edit(paths: &Paths, id: i64, number: i64) -> Result<()> {
+    run_render_stages(
+        paths,
+        id,
+        Render {
+            positions: vec![number],
+            force: false,
+            edits_only: true,
+        },
+    )?;
+    println!("{}", paths.edit_path(id, number).display());
+    Ok(())
+}
+
+fn export(paths: &Paths, id: i64, numbers: &[i64], to: Option<std::path::PathBuf>) -> Result<()> {
+    let store = open_store(paths)?;
+    let stream = store.stream(id)?.ok_or(Error::StreamNotFound(id))?;
+    let settings = Settings::load(&paths.config_path())?;
+    let shorts = export::chosen(store.shorts(id)?, numbers, id)?;
+    if shorts.is_empty() {
+        bail!(
+            "#{id} has no approved shorts; name the ones to export, e.g. `berber export {id} 1 2`"
+        );
+    }
+    let dir = to.unwrap_or_else(|| settings.resolved_output_dir());
+    let exported = export::export(
+        paths,
+        &stream,
+        &export_title(&stream),
+        &shorts,
+        &dir,
+        settings.censor,
+    )?;
+    for done in &exported {
+        println!("{:>3}  {}", done.position, done.video.display());
+        if done.stale {
+            println!(
+                "     note: its edit changed since it was rendered; run `berber render {id} {}`",
+                done.position
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The stream's title, or for one without: its VOD id or video file name.
+fn export_title(stream: &Stream) -> String {
+    if let Some(title) = &stream.title {
+        return title.clone();
+    }
+    match &stream.source {
+        Source::File(path) => path
+            .file_stem()
+            .map_or_else(|| path.to_string_lossy(), |stem| stem.to_string_lossy())
+            .into_owned(),
+        source => source.reference().into_owned(),
+    }
 }
 
 fn stream_shorts(paths: &Paths, id: i64) -> Result<(Vec<Short>, bool)> {

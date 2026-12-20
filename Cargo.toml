@@ -11,6 +11,7 @@ publish = false
 
 [workspace.dependencies]
 berber-core = { path = "crates/berber-core" }
+ab_glyph = "0.2.33"
 anyhow = "1.0.105"
 anthropic = { version = "0.3.0", default-features = false, features = ["rustls", "schemars"] }
 assert_cmd = "2.2.2"
@@ -31,8 +32,10 @@ sha2 = "0.11.3"
 tar = "0.4.47"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd", "png-format"] }
 tokio = { version = "1.54.2", features = ["macros", "rt", "time"] }
 toml = "1.2.3"
+tract-onnx = { version = "0.23.12", default-features = false }
 ureq = { version = "3.6.0", features = ["json"] }
 which = "8.0.7"
 whisper-rs = "0.16.0"

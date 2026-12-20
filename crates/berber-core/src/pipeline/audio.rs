@@ -59,7 +59,7 @@ impl Stage for Audio {
 }
 
 /// Seconds written so far, from one line of ffmpeg's `-progress` output.
-fn parse_out_time(line: &str) -> Option<f64> {
+pub(super) fn parse_out_time(line: &str) -> Option<f64> {
     let (key, value) = line.trim().split_once('=')?;
     let seconds = match key {
         "out_time_us" => value.parse::<f64>().ok()? / 1_000_000.0,

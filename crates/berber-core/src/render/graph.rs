@@ -1,0 +1,593 @@
+//! The one ffmpeg run that makes a short: the ranges cut and joined, the picture laid out,
+//! overlays and text burned in, the sound evened out, then encoded.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use super::compose::{Composition, HEIGHT, Placed, ROUND_CAM, ROUND_RING, WIDTH};
+use super::edit::{Corner, Edit};
+use super::encoder::Encoder;
+use crate::framing::CropBox;
+
+pub const ASS_FILE: &str = "captions.ass";
+pub const BUBBLE_FILE: &str = "bubble.png";
+pub const MASK_FILE: &str = "round-mask.png";
+pub const RIM_FILE: &str = "round-rim.png";
+
+/// Each part fades its sound in and out this fast, so a cut does not click.
+const AUDIO_FADE_S: f64 = 0.02;
+const LOUDNESS: &str = "loudnorm=I=-14:TP=-1.5:LRA=11";
+const LOGO_W: u32 = 200;
+const LOGO_MARGIN: u32 = 40;
+const END_CARD_COLOR: &str = "0x111114";
+
+/// What the render needs to know about the video beyond the edit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SourceInfo {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub has_audio: bool,
+}
+
+/// The files laid over the video, next to the edit in the short's folder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Overlays {
+    /// The chat bubble's size, when there is one.
+    pub bubble: Option<(u32, u32)>,
+    pub logo: Option<PathBuf>,
+}
+
+/// Frames per second of the short: the source's own up to 60, else 30.
+pub fn output_fps(fps: f64) -> u32 {
+    if fps.is_finite() && fps > 1.0 && fps <= 60.5 {
+        fps.round() as u32
+    } else {
+        30
+    }
+}
+
+fn crop(c: CropBox) -> String {
+    format!("crop={}:{}:{}:{}", c.w, c.h, c.x, c.y)
+}
+
+struct Graph {
+    chains: Vec<String>,
+    next: usize,
+}
+
+impl Graph {
+    fn label(&mut self) -> String {
+        self.next += 1;
+        format!("[t{}]", self.next)
+    }
+
+    fn add(&mut self, chain: String) {
+        self.chains.push(chain);
+    }
+}
+
+fn placed(input: &str, part: &Placed) -> String {
+    let sharpen = if part.camera { ",unsharp=5:5:0.7" } else { "" };
+    format!(
+        "{input}{},scale={}:{}:flags=lanczos{sharpen}",
+        crop(part.crop),
+        part.w,
+        part.h
+    )
+}
+
+/// The filter graph. Inputs are numbered as [`inputs`] lays them out.
+pub fn filter(
+    edit: &Edit,
+    source: &SourceInfo,
+    composition: &Composition,
+    overlays: &Overlays,
+    encoder: &Encoder,
+    fonts_dir: &str,
+) -> String {
+    let fps = output_fps(source.fps);
+    let n = edit.ranges.len();
+    let mut graph = Graph {
+        chains: Vec::new(),
+        next: 0,
+    };
+
+    let mut joined = String::new();
+    for (i, (start, end)) in edit.ranges.iter().enumerate() {
+        joined.push_str(&format!("[{i}:v]"));
+        if source.has_audio {
+            let fade_out = (end - start - AUDIO_FADE_S).max(0.0);
+            graph.add(format!(
+                "[{i}:a]afade=t=in:d={AUDIO_FADE_S},afade=t=out:st={fade_out:.3}:d={AUDIO_FADE_S}[a{i}]"
+            ));
+            joined.push_str(&format!("[a{i}]"));
+        }
+    }
+    let audio = usize::from(source.has_audio);
+    let audio_out = if source.has_audio { "[ca]" } else { "" };
+    graph.add(format!("{joined}concat=n={n}:v=1:a={audio}[cv]{audio_out}"));
+
+    let uses = usize::from(composition.background.is_some())
+        + composition.parts.len()
+        + usize::from(composition.round.is_some());
+    let copies: Vec<String> = (0..uses).map(|i| format!("[c{i}]")).collect();
+    graph.add(format!(
+        "[cv]fps={fps},setsar=1,split={uses}{}",
+        copies.join("")
+    ));
+    let mut copies = copies.into_iter();
+    let mut take = || copies.next().expect("one copy per use");
+
+    // `hue` rather than `eq`, which only GPL builds of ffmpeg have; b=-4.2 is eq's
+    // brightness=-0.42.
+    let mut base = graph.label();
+    let mut parts = composition.parts.iter();
+    match composition.background {
+        Some(background) => graph.add(format!(
+            "{}{},scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},\
+             gblur=sigma=40:steps=3,hue=s=0.8:b=-4.2,scale={WIDTH}:{HEIGHT}{base}",
+            take(),
+            crop(background),
+            WIDTH / 4,
+            HEIGHT / 4,
+            WIDTH / 4,
+            HEIGHT / 4,
+        )),
+        None => {
+            let first = parts.next().expect("a composition has parts");
+            graph.add(format!("{}{base}", placed(&take(), first)));
+        }
+    }
+    let overlay = |graph: &mut Graph, base: &mut String, top: String, at: String| {
+        let out = graph.label();
+        graph.add(format!("{base}{top}overlay={at}{out}"));
+        *base = out;
+    };
+    for part in parts {
+        let label = graph.label();
+        graph.add(format!("{}{label}", placed(&take(), part)));
+        overlay(
+            &mut graph,
+            &mut base,
+            label,
+            format!("{}:{}", part.x, part.y),
+        );
+    }
+
+    let mut input = n;
+    if overlays.bubble.is_some() {
+        input += 1;
+    }
+    if let Some(round) = &composition.round {
+        let (mask, rim) = (input, input + 1);
+        input += 2;
+        let cam = graph.label();
+        graph.add(format!("{}{cam}", placed(&take(), round)));
+        let cut = graph.label();
+        graph.add(format!(
+            "[{mask}:v]format=gray,scale={ROUND_CAM}:{ROUND_CAM}[m{mask}];{cam}[m{mask}]alphamerge{cut}"
+        ));
+        overlay(
+            &mut graph,
+            &mut base,
+            format!("[{rim}:v]"),
+            format!("{}:{}", round.x - ROUND_RING, round.y - ROUND_RING),
+        );
+        overlay(
+            &mut graph,
+            &mut base,
+            cut,
+            format!("{}:{}", round.x, round.y),
+        );
+    }
+
+    if let (Some((w, h)), Some(chat)) = (overlays.bubble, &edit.chat) {
+        let bubble = graph.label();
+        let fade_out = (chat.seconds - 0.4).max(0.0);
+        graph.add(format!(
+            "[{n}:v]format=rgba,fade=t=in:st=0:d=0.25:alpha=1,fade=t=out:st={fade_out:.2}:d=0.4:alpha=1,\
+             setpts=PTS-STARTPTS+{:.3}/TB{bubble}",
+            chat.at.max(0.0)
+        ));
+        overlay(
+            &mut graph,
+            &mut base,
+            bubble,
+            format!(
+                "x={}:y={}:eof_action=pass",
+                (WIDTH - w.min(WIDTH)) / 2,
+                composition.bubble.y(h)
+            ),
+        );
+    }
+
+    if let Some(card) = &edit.end_card {
+        let out = graph.label();
+        graph.add(format!(
+            "{base}tpad=stop_mode=add:stop_duration={:.3}:color={END_CARD_COLOR}{out}",
+            card.seconds
+        ));
+        base = out;
+    }
+
+    let out = graph.label();
+    graph.add(format!(
+        "{base}ass=filename={ASS_FILE}:fontsdir={fonts_dir}{out}"
+    ));
+    base = out;
+
+    if overlays.logo.is_some() {
+        let corner = edit.logo.as_ref().map_or(Corner::TopRight, |l| l.corner);
+        let (x, y) = match corner {
+            Corner::TopLeft => (format!("{LOGO_MARGIN}"), format!("{LOGO_MARGIN}")),
+            Corner::TopRight => (
+                format!("main_w-overlay_w-{LOGO_MARGIN}"),
+                format!("{LOGO_MARGIN}"),
+            ),
+            Corner::BottomLeft => (
+                format!("{LOGO_MARGIN}"),
+                format!("main_h-overlay_h-{LOGO_MARGIN}"),
+            ),
+            Corner::BottomRight => (
+                format!("main_w-overlay_w-{LOGO_MARGIN}"),
+                format!("main_h-overlay_h-{LOGO_MARGIN}"),
+            ),
+        };
+        let logo = graph.label();
+        graph.add(format!("[{input}:v]scale={LOGO_W}:-1{logo}"));
+        overlay(&mut graph, &mut base, logo, format!("x={x}:y={y}"));
+    }
+    graph.add(format!("{base}{}[v]", encoder.pixel_format_filter()));
+
+    let pad = edit
+        .end_card
+        .as_ref()
+        .map(|card| format!(",apad=pad_dur={:.3}", card.seconds))
+        .unwrap_or_default();
+    if source.has_audio {
+        graph.add(format!("[ca]{LOUDNESS},aresample=48000{pad}[a]"));
+    } else {
+        graph.add(format!(
+            "anullsrc=r=48000:cl=stereo,atrim=duration={:.3}{pad}[a]",
+            edit.duration()
+        ));
+    }
+    graph.chains.join(";")
+}
+
+/// The input options: each range of the source, then the bubble, the round camera's mask and
+/// rim, and the logo, those there are.
+pub fn inputs(
+    edit: &Edit,
+    source: &SourceInfo,
+    composition: &Composition,
+    overlays: &Overlays,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    for (start, end) in &edit.ranges {
+        for item in [
+            "-ss",
+            &format!("{start:.3}"),
+            "-t",
+            &format!("{:.3}", end - start),
+            "-i",
+        ] {
+            args.push(item.into());
+        }
+        args.push(edit.source.clone().into());
+    }
+    let mut push = |items: &[&str]| args.extend(items.iter().map(OsString::from));
+    if let (Some(_), Some(chat)) = (overlays.bubble, &edit.chat) {
+        let fps = output_fps(source.fps).to_string();
+        let seconds = format!("{:.3}", chat.seconds);
+        push(&[
+            "-loop",
+            "1",
+            "-framerate",
+            &fps,
+            "-t",
+            &seconds,
+            "-i",
+            BUBBLE_FILE,
+        ]);
+    }
+    if composition.round.is_some() {
+        push(&["-i", MASK_FILE, "-i", RIM_FILE]);
+    }
+    if let Some(logo) = &overlays.logo {
+        args.push("-i".into());
+        args.push(logo.clone().into());
+    }
+    args
+}
+
+/// Everything after `ffmpeg`, writing the short to `output`.
+pub fn args(
+    edit: &Edit,
+    source: &SourceInfo,
+    composition: &Composition,
+    overlays: &Overlays,
+    encoder: &Encoder,
+    fonts_dir: &str,
+    output: &Path,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+        "-y",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    args.extend(encoder.input_args().into_iter().map(OsString::from));
+    args.extend(inputs(edit, source, composition, overlays));
+    args.push("-filter_complex".into());
+    args.push(filter(edit, source, composition, overlays, encoder, fonts_dir).into());
+    for item in ["-map", "[v]", "-map", "[a]"] {
+        args.push(item.into());
+    }
+    args.extend(encoder.output_args().into_iter().map(OsString::from));
+    for item in [
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+    ] {
+        args.push(item.into());
+    }
+    args.push(output.into());
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framing::Layout;
+    use crate::render::compose::compose;
+    use crate::render::edit::tests::{framing, overlay, segments, short};
+    use crate::render::edit::{EndCard, Logo, generate};
+    use crate::render::encoder::PREFERENCE;
+    use crate::settings::Settings;
+
+    const SOURCE: SourceInfo = SourceInfo {
+        width: 1920,
+        height: 1080,
+        fps: 60.0,
+        has_audio: true,
+    };
+
+    fn edit(layout: Layout) -> Edit {
+        let mut edit = generate(
+            &short(vec![(100.0, 110.0), (130.0, 140.5)]),
+            Path::new("/videos/my vod.mp4"),
+            &framing(Layout::FaceScreen, Some(overlay())),
+            None,
+            &segments(),
+            &Settings::default(),
+        );
+        edit.layout = layout;
+        edit
+    }
+
+    fn chains(filter: &str) -> Vec<&str> {
+        filter.split(';').collect()
+    }
+
+    #[test]
+    fn camera_over_screen() {
+        let edit = edit(Layout::FaceScreen);
+        let composition = compose(&edit, 1920, 1080);
+        let overlays = Overlays {
+            bubble: Some((960, 300)),
+            logo: None,
+        };
+        let filter = filter(
+            &edit,
+            &SOURCE,
+            &composition,
+            &overlays,
+            &PREFERENCE[0],
+            "../../../../fonts",
+        );
+        assert_eq!(
+            chains(&filter),
+            [
+                "[0:a]afade=t=in:d=0.02,afade=t=out:st=9.980:d=0.02[a0]",
+                "[1:a]afade=t=in:d=0.02,afade=t=out:st=10.480:d=0.02[a1]",
+                "[0:v][a0][1:v][a1]concat=n=2:v=1:a=1[cv][ca]",
+                "[cv]fps=60,setsar=1,split=3[c0][c1][c2]",
+                "[c0]crop=390:220:1500:40,scale=270:480:force_original_aspect_ratio=increase,crop=270:480,\
+                 gblur=sigma=40:steps=3,hue=s=0.8:b=-4.2,scale=1080:1920[t1]",
+                "[c1]crop=390:220:1500:40,scale=1080:610:flags=lanczos,unsharp=5:5:0.7[t2]",
+                "[t1][t2]overlay=0:148[t3]",
+                "[c2]crop=1200:900:300:90,scale=1080:810:flags=lanczos[t4]",
+                "[t3][t4]overlay=0:998[t5]",
+                "[2:v]format=rgba,fade=t=in:st=0:d=0.25:alpha=1,fade=t=out:st=3.60:d=0.4:alpha=1,\
+                 setpts=PTS-STARTPTS+0.000/TB[t6]",
+                "[t5][t6]overlay=x=60:y=1022:eof_action=pass[t7]",
+                "[t7]ass=filename=captions.ass:fontsdir=../../../../fonts[t8]",
+                "[t8]format=yuv420p[v]",
+                "[ca]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[a]",
+            ]
+        );
+
+        let args: Vec<String> = args(
+            &edit,
+            &SOURCE,
+            &composition,
+            &overlays,
+            &PREFERENCE[0],
+            "../../../../fonts",
+            Path::new("short.mp4.part"),
+        )
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        let joined = args.join(" ");
+        assert!(
+            joined.contains(
+                "-ss 100.000 -t 10.000 -i /videos/my vod.mp4 -ss 130.000 -t 10.500 -i /videos/my vod.mp4 \
+                 -loop 1 -framerate 60 -t 4.000 -i bubble.png -filter_complex"
+            ),
+            "{joined}"
+        );
+        assert!(
+            joined.ends_with(
+                "-map [v] -map [a] -c:v libx264 -preset medium -crf 20 -profile:v high -c:a aac -b:a 192k \
+                 -ar 48000 -ac 2 -movflags +faststart -f mp4 short.mp4.part"
+            ),
+            "{joined}"
+        );
+        assert!(
+            joined.starts_with(
+                "-nostdin -hide_banner -loglevel error -nostats -progress pipe:1 -y -ss"
+            )
+        );
+    }
+
+    #[test]
+    fn full_camera_with_end_card_and_logo() {
+        let mut edit = edit(Layout::Face);
+        edit.face = Some(CropBox {
+            x: 656,
+            y: 0,
+            w: 608,
+            h: 1080,
+        });
+        edit.ranges = vec![(100.0, 110.0)];
+        edit.chat = None;
+        edit.end_card = Some(EndCard {
+            text: "Takip et".into(),
+            seconds: 2.5,
+        });
+        edit.logo = Some(Logo {
+            path: "/brand/logo.png".into(),
+            corner: Corner::BottomLeft,
+        });
+        let composition = compose(&edit, 1920, 1080);
+        let overlays = Overlays {
+            bubble: None,
+            logo: Some("/brand/logo.png".into()),
+        };
+        let source = SourceInfo {
+            fps: 29.97,
+            has_audio: false,
+            ..SOURCE
+        };
+        let vaapi = PREFERENCE.iter().find(|e| e.name == "h264_vaapi").unwrap();
+        let filter = filter(&edit, &source, &composition, &overlays, vaapi, "fonts");
+        assert_eq!(
+            chains(&filter),
+            [
+                "[0:v]concat=n=1:v=1:a=0[cv]",
+                "[cv]fps=30,setsar=1,split=1[c0]",
+                "[c0]crop=608:1080:656:0,scale=1080:1920:flags=lanczos,unsharp=5:5:0.7[t1]",
+                "[t1]tpad=stop_mode=add:stop_duration=2.500:color=0x111114[t2]",
+                "[t2]ass=filename=captions.ass:fontsdir=fonts[t3]",
+                "[1:v]scale=200:-1[t4]",
+                "[t3][t4]overlay=x=40:y=main_h-overlay_h-40[t5]",
+                "[t5]format=nv12,hwupload[v]",
+                "anullsrc=r=48000:cl=stereo,atrim=duration=10.000,apad=pad_dur=2.500[a]",
+            ]
+        );
+        let args: Vec<String> = args(
+            &edit,
+            &source,
+            &composition,
+            &overlays,
+            vaapi,
+            "fonts",
+            Path::new("o"),
+        )
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+        assert_eq!(args[8..10], ["-vaapi_device", "/dev/dri/renderD128"]);
+        assert!(
+            args.join(" ")
+                .contains("-i /videos/my vod.mp4 -i /brand/logo.png")
+        );
+    }
+
+    #[test]
+    fn game_layout_cuts_the_camera_round() {
+        let mut edit = edit(Layout::Game);
+        edit.screen = Some(CropBox {
+            x: 656,
+            y: 0,
+            w: 608,
+            h: 1080,
+        });
+        edit.face = Some(CropBox {
+            x: 1570,
+            y: 16,
+            w: 220,
+            h: 220,
+        });
+        let composition = compose(&edit, 1920, 1080);
+        let overlays = Overlays {
+            bubble: Some((960, 200)),
+            logo: None,
+        };
+        let filter = filter(
+            &edit,
+            &SOURCE,
+            &composition,
+            &overlays,
+            &PREFERENCE[0],
+            "fonts",
+        );
+        let chains = chains(&filter);
+        assert_eq!(chains[3], "[cv]fps=60,setsar=1,split=2[c0][c1]");
+        assert_eq!(
+            chains[4],
+            "[c0]crop=608:1080:656:0,scale=1080:1920:flags=lanczos[t1]"
+        );
+        assert_eq!(
+            chains[5..9],
+            [
+                "[c1]crop=220:220:1570:16,scale=340:340:flags=lanczos,unsharp=5:5:0.7[t2]",
+                "[3:v]format=gray,scale=340:340[m3]",
+                "[t2][m3]alphamerge[t3]",
+                "[t1][4:v]overlay=40:150[t4]",
+            ]
+        );
+        assert_eq!(chains[9], "[t4][t3]overlay=48:158[t5]");
+        assert!(chains[11].contains("overlay=x=60:y=542"), "{}", chains[11]);
+        let inputs: Vec<String> = inputs(&edit, &SOURCE, &composition, &overlays)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            inputs
+                .join(" ")
+                .ends_with("-i bubble.png -i round-mask.png -i round-rim.png"),
+            "{inputs:?}"
+        );
+    }
+
+    #[test]
+    fn frame_rates() {
+        assert_eq!(output_fps(60.0), 60);
+        assert_eq!(output_fps(59.94), 60);
+        assert_eq!(output_fps(29.97), 30);
+        assert_eq!(output_fps(25.0), 25);
+        assert_eq!(output_fps(120.0), 30);
+        assert_eq!(output_fps(0.0), 30);
+        assert_eq!(output_fps(f64::NAN), 30);
+    }
+}

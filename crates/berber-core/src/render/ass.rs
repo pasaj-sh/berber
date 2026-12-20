@@ -1,0 +1,320 @@
+//! The short's text as ASS subtitles, burned in by libass: captions with the word being said
+//! highlighted, the hook and the end card.
+
+use std::fmt::Write;
+
+use super::compose::{Composition, HEIGHT, WIDTH};
+use super::edit::{Edit, Font, Highlight, Size};
+use crate::censor;
+use crate::{Error, Result};
+
+/// Words are shown this much before Whisper says they start; its word times run a little late.
+pub const LEAD_S: f64 = 0.1;
+const HOOK_SIZE: u32 = 50;
+const END_SIZE: u32 = 88;
+const WHITE: &str = "&H00FFFFFF";
+const BLACK: &str = "&H00000000";
+/// White as an inline color override, which takes no alpha.
+const WHITE_TEXT: &str = "&HFFFFFF&";
+
+/// The family libass finds each font by, among the files in the fonts dir.
+pub fn family(font: Font) -> &'static str {
+    match font {
+        Font::Inter => "Inter ExtraBold",
+        Font::Bricolage => "Bricolage Grotesque ExtraBold",
+    }
+}
+
+pub fn font_size(size: Size) -> u32 {
+    match size {
+        Size::Small => 60,
+        Size::Medium => 74,
+        Size::Large => 90,
+    }
+}
+
+/// `#RRGGBB` as ASS writes colors: blue, green, red.
+pub fn color(hex: &str) -> Result<String> {
+    let digits = hex.strip_prefix('#').unwrap_or(hex);
+    let valid = digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid {
+        return Err(Error::InvalidEdit(format!(
+            "`{hex}` is not a #RRGGBB color"
+        )));
+    }
+    let digits = digits.to_ascii_uppercase();
+    Ok(format!(
+        "&H{}{}{}&",
+        &digits[4..6],
+        &digits[2..4],
+        &digits[0..2]
+    ))
+}
+
+/// `h:mm:ss.cc`
+fn time(seconds: f64) -> String {
+    let cs = (seconds.max(0.0) * 100.0).round() as u64;
+    format!(
+        "{}:{:02}:{:02}.{:02}",
+        cs / 360_000,
+        cs / 6000 % 60,
+        cs / 100 % 60,
+        cs % 100
+    )
+}
+
+/// Text as ASS shows it literally: no override blocks, no escapes, one line.
+pub fn escape(text: &str) -> String {
+    text.replace('\\', "")
+        .replace('{', "(")
+        .replace('}', ")")
+        .replace(['\n', '\r'], " ")
+}
+
+/// Uppercase as the language writes it: in Turkish and Azerbaijani `i` becomes `İ`.
+pub fn uppercase(text: &str, language: &str) -> String {
+    if matches!(language, "tr" | "az") {
+        text.chars()
+            .flat_map(|c| match c {
+                'i' => vec!['İ'],
+                'ı' => vec!['I'],
+                c => c.to_uppercase().collect(),
+            })
+            .collect()
+    } else {
+        text.to_uppercase()
+    }
+}
+
+pub fn subtitles(edit: &Edit, composition: &Composition) -> Result<String> {
+    let captions = &edit.captions;
+    let family = family(captions.style.font);
+    let size = font_size(captions.size);
+    let outline = (f64::from(size) / 10.5).round();
+    let accent = color(&captions.style.accent)?;
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "[Script Info]\n\
+         ScriptType: v4.00+\n\
+         PlayResX: {WIDTH}\n\
+         PlayResY: {HEIGHT}\n\
+         WrapStyle: 0\n\
+         ScaledBorderAndShadow: yes\n\
+         YCbCr Matrix: TV.709\n\
+         \n\
+         [V4+ Styles]\n\
+         Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, \
+         Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, \
+         Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Cap,{family},{size},{WHITE},{WHITE},{BLACK},{BLACK},0,0,0,0,100,100,0,0,1,{outline},0,5,60,60,0,1\n\
+         Style: Hook,{family},{HOOK_SIZE},{WHITE},{WHITE},{BLACK},&HB0000000,0,0,0,0,100,100,0,0,3,14,0,5,70,70,0,1\n\
+         Style: End,{family},{END_SIZE},{WHITE},{WHITE},{BLACK},{BLACK},0,0,0,0,100,100,0,0,1,0,0,5,90,90,0,1\n\
+         \n\
+         [Events]\n\
+         Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    );
+    let shown = |text: &str| {
+        let text = censor::shown(text, edit.censor);
+        let text = if captions.style.uppercase {
+            uppercase(&text, &captions.language)
+        } else {
+            text
+        };
+        escape(&text)
+    };
+
+    if let Some(hook) = &edit.hook {
+        let _ = writeln!(
+            out,
+            "Dialogue: 1,{},{},Hook,,0,0,0,,{{\\pos({},{})\\fad(150,250)}}{}",
+            time(0.0),
+            time(hook.seconds),
+            WIDTH / 2,
+            composition.captions[0],
+            shown(&hook.text)
+        );
+    }
+
+    let y = composition.caption_y(captions.position);
+    let pos = format!("{{\\pos({},{y})}}", WIDTH / 2);
+    for cue in &captions.cues {
+        let words: Vec<String> = cue.words.iter().map(|w| shown(&w.text)).collect();
+        if words.is_empty() {
+            continue;
+        }
+        let mut line = |start: f64, end: f64, text: String| {
+            let (start, end) = ((start - LEAD_S).max(0.0), (end - LEAD_S).max(0.0));
+            if end - start >= 0.01 {
+                let _ = writeln!(
+                    out,
+                    "Dialogue: 0,{},{},Cap,,0,0,0,,{pos}{text}",
+                    time(start),
+                    time(end)
+                );
+            }
+        };
+        match captions.highlight {
+            Highlight::Off => line(cue.start, cue.end, words.join(" ")),
+            Highlight::Color => {
+                // The cue shows before its first word too, so the highlight never jumps ahead.
+                for (i, word) in cue.words.iter().enumerate() {
+                    let start = if i == 0 { cue.start } else { word.start };
+                    let end = cue.words.get(i + 1).map_or(cue.end, |next| next.start);
+                    let text: Vec<String> = words
+                        .iter()
+                        .enumerate()
+                        .map(|(j, text)| {
+                            if j == i {
+                                format!("{{\\c{accent}}}{text}{{\\c{WHITE_TEXT}}}")
+                            } else {
+                                text.clone()
+                            }
+                        })
+                        .collect();
+                    line(start, end, text.join(" "));
+                }
+            }
+        }
+    }
+
+    if let Some(card) = &edit.end_card {
+        let start = edit.duration();
+        let _ = writeln!(
+            out,
+            "Dialogue: 2,{},{},End,,0,0,0,,{{\\pos({},{})\\fad(200,0)}}{}",
+            time(start),
+            time(start + card.seconds),
+            WIDTH / 2,
+            HEIGHT / 2,
+            shown(&card.text)
+        );
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framing::Layout;
+    use crate::render::captions::{Cue, CueWord};
+    use crate::render::compose::compose;
+    use crate::render::edit::tests::{framing, overlay, segments, short};
+    use crate::render::edit::{EndCard, Hook, Position, generate};
+    use crate::settings::Settings;
+
+    fn edit() -> Edit {
+        let mut edit = generate(
+            &short(vec![(100.0, 110.0)]),
+            std::path::Path::new("/videos/vod.mp4"),
+            &framing(Layout::FaceScreen, Some(overlay())),
+            None,
+            &segments(),
+            &Settings::default(),
+        );
+        edit.captions.cues = vec![Cue {
+            start: 0.2,
+            end: 1.5,
+            words: vec![
+                CueWord {
+                    start: 0.2,
+                    end: 0.5,
+                    text: "Siktir".into(),
+                },
+                CueWord {
+                    start: 0.6,
+                    end: 0.9,
+                    text: "{bunu}".into(),
+                },
+                CueWord {
+                    start: 1.0,
+                    end: 1.3,
+                    text: "istiyorum".into(),
+                },
+            ],
+        }];
+        edit
+    }
+
+    fn dialogues(ass: &str) -> Vec<&str> {
+        ass.lines().filter(|l| l.starts_with("Dialogue:")).collect()
+    }
+
+    #[test]
+    fn each_word_lights_up_in_turn() {
+        let edit = edit();
+        let composition = compose(&edit, 1920, 1080);
+        let ass = subtitles(&edit, &composition).unwrap();
+        assert!(ass.contains("PlayResX: 1080\nPlayResY: 1920\n"), "{ass}");
+        assert!(
+            ass.contains("Style: Cap,Inter ExtraBold,74,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,7,0,5,60,60,0,1\n"),
+            "{ass}"
+        );
+        let lines = dialogues(&ass);
+        assert_eq!(
+            lines,
+            [
+                "Dialogue: 0,0:00:00.10,0:00:00.50,Cap,,0,0,0,,{\\pos(540,878)}{\\c&H00E5FF&}S*ktir{\\c&HFFFFFF&} (bunu) istiyorum",
+                "Dialogue: 0,0:00:00.50,0:00:00.90,Cap,,0,0,0,,{\\pos(540,878)}S*ktir {\\c&H00E5FF&}(bunu){\\c&HFFFFFF&} istiyorum",
+                "Dialogue: 0,0:00:00.90,0:00:01.40,Cap,,0,0,0,,{\\pos(540,878)}S*ktir (bunu) {\\c&H00E5FF&}istiyorum{\\c&HFFFFFF&}",
+            ]
+        );
+    }
+
+    #[test]
+    fn styles_positions_and_extras() {
+        let mut edit = edit();
+        edit.censor = false;
+        edit.captions.highlight = Highlight::Off;
+        edit.captions.position = Position::Bottom;
+        edit.captions.style.uppercase = true;
+        edit.captions.style.font = Font::Bricolage;
+        edit.captions.style.accent = "#ff0000".into();
+        edit.captions.size = Size::Large;
+        edit.hook = Some(Hook {
+            text: "Neden?\nBöyle".into(),
+            seconds: 3.2,
+        });
+        edit.end_card = Some(EndCard {
+            text: "takip et".into(),
+            seconds: 2.0,
+        });
+        let composition = compose(&edit, 1920, 1080);
+        let ass = subtitles(&edit, &composition).unwrap();
+        assert!(
+            ass.contains("Style: Cap,Bricolage Grotesque ExtraBold,90,"),
+            "{ass}"
+        );
+        assert_eq!(
+            dialogues(&ass),
+            [
+                "Dialogue: 1,0:00:00.00,0:00:03.20,Hook,,0,0,0,,{\\pos(540,74)\\fad(150,250)}NEDEN? BÖYLE",
+                "Dialogue: 0,0:00:00.10,0:00:01.40,Cap,,0,0,0,,{\\pos(540,1638)}SİKTİR (BUNU) İSTİYORUM",
+                "Dialogue: 2,0:00:10.00,0:00:12.00,End,,0,0,0,,{\\pos(540,960)\\fad(200,0)}TAKİP ET",
+            ]
+        );
+
+        edit.captions.language = "en".into();
+        let ass = subtitles(&edit, &composition).unwrap();
+        assert!(ass.contains("SIKTIR (BUNU) ISTIYORUM"), "{ass}");
+
+        edit.captions.style.accent = "yellow".into();
+        assert!(matches!(
+            subtitles(&edit, &composition),
+            Err(Error::InvalidEdit(_))
+        ));
+    }
+
+    #[test]
+    fn colors_and_times() {
+        assert_eq!(color("#FFE500").unwrap(), "&H00E5FF&");
+        assert_eq!(color("9146ff").unwrap(), "&HFF4691&");
+        assert!(color("#FFF").is_err());
+        assert_eq!(time(0.0), "0:00:00.00");
+        assert_eq!(time(59.999), "0:01:00.00");
+        assert_eq!(time(3723.456), "1:02:03.46");
+        assert_eq!(time(-1.0), "0:00:00.00");
+        assert_eq!(escape("a\\Nb {x}\r\ny"), "aNb (x)  y");
+        assert_eq!(uppercase("şişli ılık", "tr"), "ŞİŞLİ ILIK");
+    }
+}

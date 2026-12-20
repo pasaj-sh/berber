@@ -184,7 +184,9 @@ fn run_and_status_without_tools() {
             "transcript",
             "signals",
             "moments",
-            "shorts"
+            "shorts",
+            "framing",
+            "render"
         ],
         "{status}"
     );
@@ -595,5 +597,28 @@ fn shorts_list_and_detail() {
     assert!(raw.contains("Shit happens"), "{raw}");
 
     let err = stderr_of_failure(home, &["shorts", "1", "9"]);
+    assert!(err.contains("#1 has no short 9"), "{err}");
+
+    let out = home.join("out");
+    let out_arg = out.to_str().unwrap();
+    let err = stderr_of_failure(home, &["export", "1", "--to", out_arg]);
+    assert!(err.contains("#1 has no approved shorts"), "{err}");
+    let err = stderr_of_failure(home, &["export", "1", "1", "--to", out_arg]);
+    assert!(
+        err.contains("short 1 of #1 is not rendered yet; run `berber render 1 1`"),
+        "{err}"
+    );
+    let video = paths.short_video_path(id, 1);
+    std::fs::create_dir_all(video.parent().unwrap()).unwrap();
+    std::fs::write(&video, b"mp4").unwrap();
+    let exported = stdout(home, &["export", "1", "1", "--to", out_arg]);
+    let file = out.join("1234567890 - Rust mı Go mu.mp4");
+    assert!(exported.contains(&file.display().to_string()), "{exported}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"mp4");
+    let text = std::fs::read_to_string(out.join("1234567890 - Rust mı Go mu.txt")).unwrap();
+    assert!(text.starts_with("Rust mı Go mu?\n\nBir izleyici"), "{text}");
+    assert!(text.contains("siktir et"), "censoring is off: {text}");
+
+    let err = stderr_of_failure(home, &["render", "1", "9"]);
     assert!(err.contains("#1 has no short 9"), "{err}");
 }

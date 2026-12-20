@@ -17,6 +17,11 @@ const MOMENTS_FILE: &str = "moments.json";
 const MOMENTS_PARTS_DIR: &str = "moments.parts";
 const SHORTS_PARTS_DIR: &str = "shorts.parts";
 const USAGE_FILE: &str = "usage.json";
+const FRAMING_FILE: &str = "framing.json";
+const SHORTS_DIR: &str = "shorts";
+const EDIT_FILE: &str = "edit.json";
+const SHORT_VIDEO_FILE: &str = "short.mp4";
+const RENDERED_FILE: &str = "rendered.json";
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -128,6 +133,36 @@ impl Paths {
         self.stream_dir_path(stream_id).join(USAGE_FILE)
     }
 
+    /// Where the streamer's camera and screen are in the video.
+    pub fn framing_path(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(FRAMING_FILE)
+    }
+
+    /// Everything made for one short, by its number in the list.
+    pub fn short_dir(&self, stream_id: i64, position: i64) -> PathBuf {
+        self.stream_dir_path(stream_id)
+            .join(SHORTS_DIR)
+            .join(position.to_string())
+    }
+
+    /// How the short is put together; the one file a render reads besides the video.
+    pub fn edit_path(&self, stream_id: i64, position: i64) -> PathBuf {
+        self.short_dir(stream_id, position).join(EDIT_FILE)
+    }
+
+    pub fn short_video_path(&self, stream_id: i64, position: i64) -> PathBuf {
+        self.short_dir(stream_id, position).join(SHORT_VIDEO_FILE)
+    }
+
+    /// What the last render of a short was made from, so an unchanged short is not rendered again.
+    pub fn rendered_path(&self, stream_id: i64, position: i64) -> PathBuf {
+        self.short_dir(stream_id, position).join(RENDERED_FILE)
+    }
+
+    pub fn fonts_dir(&self) -> Result<PathBuf> {
+        create(self.data_dir.join("fonts"))
+    }
+
     pub fn models_dir(&self) -> Result<PathBuf> {
         create(self.data_dir.join("models"))
     }
@@ -181,6 +216,7 @@ mod tests {
         assert!(stream.is_dir());
         assert!(paths.models_dir().unwrap().is_dir());
         assert!(paths.tools_dir().unwrap().is_dir());
+        assert_eq!(paths.fonts_dir().unwrap(), home.path().join("data/fonts"));
         assert!(available_space(home.path()).unwrap() > 0);
     }
 
@@ -207,6 +243,13 @@ mod tests {
         assert_eq!(paths.moments_parts_dir(1), dir.join("moments.parts"));
         assert_eq!(paths.shorts_parts_dir(1), dir.join("shorts.parts"));
         assert_eq!(paths.usage_path(1), dir.join("usage.json"));
+        assert_eq!(paths.framing_path(1), dir.join("framing.json"));
+        assert_eq!(paths.edit_path(1, 12), dir.join("shorts/12/edit.json"));
+        assert_eq!(paths.short_video_path(1, 3), dir.join("shorts/3/short.mp4"));
+        assert_eq!(
+            paths.rendered_path(1, 3),
+            dir.join("shorts/3/rendered.json")
+        );
 
         stream.source = Source::File("/videos/vod.mkv".into());
         assert_eq!(paths.video_path(&stream), Path::new("/videos/vod.mkv"));

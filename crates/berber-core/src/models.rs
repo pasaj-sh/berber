@@ -1,5 +1,6 @@
-//! The speech-to-text models: which whisper.cpp model file each `whisper_model` setting uses,
-//! and downloading them from Hugging Face into the models dir.
+//! The models berber runs locally: which whisper.cpp model file each `whisper_model` setting
+//! uses, the face detector that finds the streamer's camera, and downloading them from
+//! Hugging Face into the models dir.
 
 use std::path::{Path, PathBuf};
 
@@ -13,13 +14,15 @@ use crate::{Error, Paths, Result};
 const HUGGING_FACE: &str = "https://huggingface.co";
 
 /// A model file at a fixed commit of its Hugging Face repo, so its contents cannot change
-/// under us; the SHA-256 to check it against comes from the repo's file listing.
+/// under us; the SHA-256 to check it against is pinned here, or else comes from the repo's
+/// file listing.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ModelFile {
     pub name: &'static str,
     pub size: u64,
     repo: &'static str,
     revision: &'static str,
+    sha256: Option<&'static str>,
     pub(crate) alignment: Option<Alignment>,
 }
 
@@ -40,6 +43,7 @@ const FAST: ModelFile = ModelFile {
     size: 264_464_607,
     repo: WHISPER_REPO,
     revision: WHISPER_REVISION,
+    sha256: None,
     alignment: Some(Alignment::Small),
 };
 
@@ -48,6 +52,7 @@ const BALANCED: ModelFile = ModelFile {
     size: 874_188_075,
     repo: WHISPER_REPO,
     revision: WHISPER_REVISION,
+    sha256: None,
     alignment: Some(Alignment::LargeV3Turbo),
 };
 
@@ -56,6 +61,7 @@ const BEST: ModelFile = ModelFile {
     size: 1_081_140_203,
     repo: WHISPER_REPO,
     revision: WHISPER_REVISION,
+    sha256: None,
     alignment: Some(Alignment::LargeV3),
 };
 
@@ -65,6 +71,18 @@ pub const VAD: ModelFile = ModelFile {
     size: 885_098,
     repo: "ggml-org/whisper-vad",
     revision: "9ffd54a1e1ee413ddf265af9913beaf518d1639b",
+    sha256: None,
+    alignment: None,
+};
+
+/// YuNet from the OpenCV model zoo (MIT), which tells the streamer's camera from the rest of
+/// the picture.
+pub const FACES: ModelFile = ModelFile {
+    name: "face_detection_yunet_2023mar.onnx",
+    size: 232_589,
+    repo: "opencv/face_detection_yunet",
+    revision: "3cc26e7f1014a5ee5d74a42acee58bafc9d0a310",
+    sha256: Some("8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"),
     alignment: None,
 };
 
@@ -153,23 +171,44 @@ impl Models {
         }
         let client = Client::new();
         for file in missing {
-            let listing: Vec<ListedFile> = client.json(&file.listing_url())?;
-            let sha256 =
+            self.download(&client, file, progress)?;
+        }
+        Ok(true)
+    }
+
+    /// The face detector, downloaded first if it is not installed yet.
+    pub fn faces(&self, progress: &mut dyn Progress) -> Result<PathBuf> {
+        if !self.is_installed(&FACES) {
+            self.download(&Client::new(), &FACES, progress)?;
+        }
+        Ok(self.path(&FACES))
+    }
+
+    fn download(
+        &self,
+        client: &Client,
+        file: &ModelFile,
+        progress: &mut dyn Progress,
+    ) -> Result<()> {
+        let sha256 = match file.sha256 {
+            Some(sha256) => sha256.to_string(),
+            None => {
+                let listing: Vec<ListedFile> = client.json(&file.listing_url())?;
                 listed_sha256(&listing, file.name).ok_or_else(|| Error::ChecksumMissing {
                     file: file.name.to_string(),
                     list: format!("the {} file listing", file.repo),
-                })?;
-            let download = client.download(
-                &file.url(),
-                file.name,
-                &self.dir,
-                &sha256,
-                file.size,
-                progress,
-            )?;
-            download::install_file(download, &self.path(file))?;
-        }
-        Ok(true)
+                })?
+            }
+        };
+        let download = client.download(
+            &file.url(),
+            file.name,
+            &self.dir,
+            &sha256,
+            file.size,
+            progress,
+        )?;
+        download::install_file(download, &self.path(file))
     }
 
     /// Paths to the model and the voice activity model, or an error saying how to get them.
@@ -249,6 +288,12 @@ mod tests {
             "https://huggingface.co/api/models/ggml-org/whisper-vad/tree/\
              9ffd54a1e1ee413ddf265af9913beaf518d1639b"
         );
+        assert_eq!(
+            FACES.url(),
+            "https://huggingface.co/opencv/face_detection_yunet/resolve/\
+             3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx"
+        );
+        assert!(FACES.sha256.is_some_and(|sha| sha.len() == 64));
         let names: Vec<&str> = [FAST, BALANCED, BEST, VAD].iter().map(|f| f.name).collect();
         assert!(
             names

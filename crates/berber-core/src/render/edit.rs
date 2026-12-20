@@ -1,0 +1,527 @@
+//! The edit list: everything a short's render is made from besides the video, kept as
+//! `shorts/<number>/edit.json`. Berber writes one from the short when there is none; after
+//! that it is the user's, and a render reads nothing else.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::captions::{self, Cue, Stitch};
+use crate::framing::{Cam, CamKind, CropBox, Framing, Layout};
+use crate::moments::Ranges;
+use crate::settings::{Profile, Settings};
+use crate::store::Short;
+use crate::transcript::Segment;
+use crate::{Error, Result};
+
+pub const VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Edit {
+    pub version: u32,
+    /// The video the short is cut from.
+    pub source: PathBuf,
+    /// The parts of the video shown, `(start, end)` seconds, in order.
+    pub ranges: Ranges,
+    pub layout: Layout,
+    /// The part of the screen shown, in pixels of the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<CropBox>,
+    /// The part of the picture showing the streamer, in pixels of the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<CropBox>,
+    pub captions: Captions,
+    /// A line of text at the top for the first seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook: Option<Hook>,
+    /// The viewer message the short answers, shown as a chat bubble.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<Bubble>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<Logo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_card: Option<EndCard>,
+    /// Mask swear words in every text on screen.
+    pub censor: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Captions {
+    pub position: Position,
+    pub size: Size,
+    pub highlight: Highlight,
+    pub style: BrandKit,
+    /// Whisper's code for the language they are in; decides how letters are uppercased.
+    #[serde(default)]
+    pub language: String,
+    /// Times are on the short's clock.
+    pub cues: Vec<Cue>,
+}
+
+/// How a channel's shorts look.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrandKit {
+    pub font: Font,
+    pub uppercase: bool,
+    /// `#RRGGBB`: the word being said.
+    pub accent: String,
+}
+
+impl Default for BrandKit {
+    fn default() -> Self {
+        Self {
+            font: Font::Inter,
+            uppercase: false,
+            accent: "#FFE500".into(),
+        }
+    }
+}
+
+text_enum! {
+    pub enum Font {
+        Inter => "inter",
+        Bricolage => "bricolage",
+    }
+}
+
+text_enum! {
+    pub enum Position {
+        Top => "top",
+        Middle => "middle",
+        Bottom => "bottom",
+    }
+}
+
+text_enum! {
+    pub enum Size {
+        Small => "small",
+        Medium => "medium",
+        Large => "large",
+    }
+}
+
+text_enum! {
+    pub enum Highlight {
+        /// The word being said in the accent color.
+        Color => "color",
+        /// The whole cue in one color.
+        Off => "none",
+    }
+}
+
+text_enum! {
+    pub enum BubbleStyle {
+        Twitch => "twitch",
+        Kick => "kick",
+        Plain => "plain",
+    }
+}
+
+text_enum! {
+    pub enum Corner {
+        TopLeft => "top_left",
+        TopRight => "top_right",
+        BottomLeft => "bottom_left",
+        BottomRight => "bottom_right",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hook {
+    pub text: String,
+    pub seconds: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bubble {
+    pub user: String,
+    /// `#RRGGBB`, the name color the user picked in chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    pub text: String,
+    pub style: BubbleStyle,
+    /// When it appears, in seconds of the short.
+    pub at: f64,
+    pub seconds: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Logo {
+    /// A PNG, ideally with transparency.
+    pub path: PathBuf,
+    pub corner: Corner,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EndCard {
+    pub text: String,
+    pub seconds: f64,
+}
+
+impl Edit {
+    pub fn read(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path).map_err(Error::io(path))?;
+        let parse_error = |source| Error::EditFile {
+            path: path.to_path_buf(),
+            source,
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(parse_error)?;
+        let found = value
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if found > u64::from(VERSION) {
+            return Err(Error::EditTooNew {
+                path: path.to_path_buf(),
+                found: u32::try_from(found).unwrap_or(u32::MAX),
+                supported: VERSION,
+            });
+        }
+        serde_json::from_value(value).map_err(parse_error)
+    }
+
+    pub fn write(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            crate::paths::create(dir.to_path_buf())?;
+        }
+        crate::transcript::write_json(path, self)
+    }
+
+    pub fn duration(&self) -> f64 {
+        Stitch::new(&self.ranges).duration()
+    }
+}
+
+/// How long a chat bubble stays: long enough to read, at most 9 seconds.
+pub fn bubble_seconds(text: &str) -> f64 {
+    (2.5 + text.chars().count() as f64 / 20.0).clamp(4.0, 9.0)
+}
+
+/// What a short starts as: the stream's framing, or a camera filling the picture when this
+/// short's own frames show one, the captions from the transcript, and the chat message it
+/// answers.
+pub fn generate(
+    short: &Short,
+    source: &Path,
+    framing: &Framing,
+    full_cam: Option<Cam>,
+    segments: &[Segment],
+    settings: &Settings,
+) -> Edit {
+    let stitch = Stitch::new(&short.ranges);
+    let words = captions::glue(stitch.words(segments));
+    let video = framing.video;
+    let cam = full_cam.or(framing.cam);
+    let layout = match (full_cam, framing.layout) {
+        (Some(_), _) => Layout::Face,
+        (None, Layout::Face) if framing.cam.is_some_and(|c| c.kind == CamKind::Full) => {
+            Layout::Face
+        }
+        (None, layout) => layout,
+    };
+    let layout = match (layout, settings.profile, cam) {
+        (Layout::FaceScreen, Profile::Gaming, Some(_)) => Layout::Game,
+        (layout, _, _) => layout,
+    };
+    let screen = match layout {
+        Layout::Game => CropBox::fit(
+            0.0,
+            0.0,
+            f64::from(video.width),
+            f64::from(video.height),
+            video.width,
+            video.height,
+        )
+        .with_aspect(9.0 / 16.0, video.width, video.height),
+        _ => framing.screen,
+    };
+    let face = cam.map(|cam| match (layout, cam.kind) {
+        (Layout::Game, _) => {
+            let side = f64::from(cam.crop.w.min(cam.crop.h));
+            let (cx, cy) = cam.face.center();
+            CropBox::fit(
+                cx - side / 2.0,
+                cy - side / 2.0,
+                side,
+                side,
+                video.width,
+                video.height,
+            )
+        }
+        _ => cam.crop,
+    });
+    let position = match layout {
+        Layout::FaceScreen => Position::Middle,
+        Layout::Face if cam.is_some_and(|c| c.kind == CamKind::Full) => Position::Middle,
+        _ => Position::Bottom,
+    };
+    let chat = short.chat_message.as_ref().map(|message| Bubble {
+        user: message.user.clone(),
+        color: message.color.clone(),
+        text: message.text.clone(),
+        style: BubbleStyle::Twitch,
+        at: 0.0,
+        seconds: bubble_seconds(&message.text),
+    });
+    Edit {
+        version: VERSION,
+        source: source.to_path_buf(),
+        ranges: short.ranges.clone(),
+        layout,
+        screen: (layout != Layout::Face).then_some(screen),
+        face: if layout == Layout::Screen { None } else { face },
+        captions: Captions {
+            position,
+            size: Size::Medium,
+            highlight: Highlight::Color,
+            style: BrandKit::default(),
+            language: captions::language(segments, &stitch),
+            cues: captions::cues(&words),
+        },
+        hook: None,
+        chat,
+        logo: None,
+        end_card: None,
+        censor: settings.censor,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::chat::ChatMessage;
+    use crate::framing::{Video, screen_box};
+    use crate::store::ShortStatus;
+    use crate::transcript::word;
+
+    pub(crate) const HD: Video = Video {
+        width: 1920,
+        height: 1080,
+        fps: 60.0,
+    };
+
+    pub(crate) fn overlay() -> Cam {
+        Cam {
+            kind: CamKind::Overlay,
+            crop: CropBox {
+                x: 1500,
+                y: 40,
+                w: 390,
+                h: 220,
+            },
+            face: CropBox {
+                x: 1650,
+                y: 90,
+                w: 60,
+                h: 70,
+            },
+        }
+    }
+
+    pub(crate) fn framing(layout: Layout, cam: Option<Cam>) -> Framing {
+        Framing {
+            version: crate::framing::VERSION,
+            video: HD,
+            layout,
+            screen: screen_box(HD, cam.as_ref()),
+            cam,
+            confidence: 0.9,
+            samples: 12,
+            faces_seen: 11,
+        }
+    }
+
+    pub(crate) fn short(ranges: Ranges) -> Short {
+        Short {
+            id: 1,
+            stream_id: 1,
+            position: 3,
+            start_s: ranges[0].0,
+            end_s: ranges[ranges.len() - 1].1,
+            score: Some(8.0),
+            title: Some("Bir başlık".into()),
+            description: Some("Bir açıklama.".into()),
+            why: None,
+            status: ShortStatus::Pending,
+            reject_reason: None,
+            shared: false,
+            created_at: "2026-12-20T10:00:00Z".into(),
+            ranges,
+            chat_message: Some(ChatMessage {
+                offset_s: 90.0,
+                user: "viewer_one".into(),
+                color: Some("#1E1E80".into()),
+                text: "hocam bu neden çalışmıyor?".into(),
+                badges: Vec::new(),
+                emotes: Vec::new(),
+            }),
+            model: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: None,
+        }
+    }
+
+    pub(crate) fn segments() -> Vec<Segment> {
+        vec![
+            Segment::from_words(
+                vec![
+                    word(100.2, 100.5, "Şimdi"),
+                    word(100.6, 100.9, "bakalım"),
+                    word(101.0, 101.4, "neden."),
+                ],
+                "tr",
+            )
+            .unwrap(),
+            Segment::from_words(vec![word(130.5, 131.0, "Tamam")], "tr").unwrap(),
+        ]
+    }
+
+    #[test]
+    fn generated_from_the_short_and_the_framing() {
+        let short = short(vec![(100.0, 110.0), (130.0, 140.0)]);
+        let settings = Settings::default();
+        let edit = generate(
+            &short,
+            Path::new("/videos/vod.mp4"),
+            &framing(Layout::FaceScreen, Some(overlay())),
+            None,
+            &segments(),
+            &settings,
+        );
+        assert_eq!(edit.layout, Layout::FaceScreen);
+        assert_eq!(edit.face, Some(overlay().crop));
+        assert_eq!(edit.screen.unwrap().w, 1200);
+        assert_eq!(edit.captions.position, Position::Middle);
+        assert_eq!(edit.captions.language, "tr");
+        let cues: Vec<usize> = edit.captions.cues.iter().map(|c| c.words.len()).collect();
+        assert_eq!(cues, [3, 1]);
+        assert!((edit.captions.cues[1].start - 10.5).abs() < 1e-9);
+        assert_eq!(edit.duration(), 20.0);
+        let chat = edit.chat.as_ref().unwrap();
+        assert_eq!((chat.user.as_str(), chat.at), ("viewer_one", 0.0));
+        assert_eq!(chat.seconds, 4.0);
+        assert!(edit.censor);
+
+        let full = Cam {
+            kind: CamKind::Full,
+            crop: CropBox {
+                x: 600,
+                y: 0,
+                w: 608,
+                h: 1080,
+            },
+            face: CropBox {
+                x: 800,
+                y: 300,
+                w: 200,
+                h: 240,
+            },
+        };
+        let scene = generate(
+            &short,
+            Path::new("/videos/vod.mp4"),
+            &framing(Layout::FaceScreen, Some(overlay())),
+            Some(full),
+            &segments(),
+            &settings,
+        );
+        assert_eq!(
+            (scene.layout, scene.face, scene.screen),
+            (Layout::Face, Some(full.crop), None)
+        );
+        assert_eq!(scene.captions.position, Position::Middle);
+
+        let screen_only = generate(
+            &short,
+            Path::new("/videos/vod.mp4"),
+            &framing(Layout::Screen, None),
+            None,
+            &segments(),
+            &settings,
+        );
+        assert_eq!(screen_only.layout, Layout::Screen);
+        assert_eq!(screen_only.face, None);
+        assert_eq!(screen_only.captions.position, Position::Bottom);
+    }
+
+    #[test]
+    fn gaming_streams_get_the_round_camera() {
+        let settings = Settings {
+            profile: Profile::Gaming,
+            censor: false,
+            ..Settings::default()
+        };
+        let edit = generate(
+            &short(vec![(100.0, 110.0)]),
+            Path::new("/videos/vod.mp4"),
+            &framing(Layout::FaceScreen, Some(overlay())),
+            None,
+            &segments(),
+            &settings,
+        );
+        assert_eq!(edit.layout, Layout::Game);
+        let face = edit.face.unwrap();
+        assert_eq!(face.w, face.h, "square, for a round cut");
+        assert_eq!(face.w, 220);
+        let screen = edit.screen.unwrap();
+        assert_eq!((screen.w, screen.h), (608, 1080));
+        assert!(!edit.censor);
+    }
+
+    #[test]
+    fn json_roundtrip_and_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shorts/3/edit.json");
+        let mut edit = generate(
+            &short(vec![(100.0, 110.0)]),
+            Path::new("/videos/vod.mp4"),
+            &framing(Layout::FaceScreen, Some(overlay())),
+            None,
+            &segments(),
+            &Settings::default(),
+        );
+        edit.logo = Some(Logo {
+            path: "/brand/logo.png".into(),
+            corner: Corner::TopRight,
+        });
+        edit.end_card = Some(EndCard {
+            text: "Takip et".into(),
+            seconds: 2.0,
+        });
+        edit.write(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        for expected in [
+            "\"version\": 1",
+            "\"layout\": \"face_screen\"",
+            "\"corner\": \"top_right\"",
+            "\"accent\": \"#FFE500\"",
+            "\"style\": \"twitch\"",
+        ] {
+            assert!(text.contains(expected), "{expected} in {text}");
+        }
+        assert!(!text.contains("\"hook\""), "{text}");
+        assert_eq!(Edit::read(&path).unwrap(), edit);
+
+        let newer = text.replace("\"version\": 1", "\"version\": 2");
+        fs::write(&path, newer).unwrap();
+        assert!(matches!(
+            Edit::read(&path),
+            Err(Error::EditTooNew {
+                found: 2,
+                supported: 1,
+                ..
+            })
+        ));
+        fs::write(&path, "{\"version\": 1}").unwrap();
+        assert!(matches!(Edit::read(&path), Err(Error::EditFile { .. })));
+    }
+
+    #[test]
+    fn bubbles_stay_long_enough_to_read() {
+        assert_eq!(bubble_seconds("selam"), 4.0);
+        assert_eq!(bubble_seconds(&"a".repeat(100)), 7.5);
+        assert_eq!(bubble_seconds(&"a".repeat(500)), 9.0);
+    }
+}
