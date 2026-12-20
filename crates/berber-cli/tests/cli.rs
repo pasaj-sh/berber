@@ -168,10 +168,114 @@ fn run_and_status_without_tools() {
     let words: Vec<&str> = metadata.split_whitespace().take(3).collect();
     assert_eq!(words, ["metadata", "failed", "0%"], "{status}");
     assert!(metadata.ends_with(missing), "{status}");
+    let stages: Vec<&str> = lines
+        .iter()
+        .skip_while(|l| !l.starts_with("STAGE"))
+        .skip(1)
+        .map(|l| l.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(stages, ["metadata", "video", "chat", "audio"], "{status}");
+    for stage in &lines[lines.len() - 3..] {
+        let words: Vec<&str> = stage.split_whitespace().collect();
+        assert_eq!(words[1..], ["pending", "0%"], "{status}");
+    }
 
     assert!(stdout(home, &["list"]).contains("failed"));
     let err = stderr_of_failure(home, &["status", "9"]);
     assert!(err.contains("no stream #9"), "{err}");
     let err = stderr_of_failure(home, &["run", "9"]);
     assert!(err.contains("no stream #9"), "{err}");
+}
+
+#[test]
+fn chat_lines() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let err = stderr_of_failure(home, &["chat", "1"]);
+    assert!(err.contains("no stream #1"), "{err}");
+
+    stdout(home, &["add", "https://www.twitch.tv/videos/1234567890"]);
+    let err = stderr_of_failure(home, &["chat", "1"]);
+    assert!(
+        err.contains("the chat of #1 has not been fetched yet; run `berber run 1`"),
+        "{err}"
+    );
+
+    let dir = home.join("data/streams/1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("chat.jsonl"),
+        concat!(
+            r##"{"offset_s":155,"user":"viewer_one","color":"#DAA520","text":"YAYIN BAŞLADI","badges":["subscriber/3"]}"##,
+            "\n",
+            r#"{"offset_s":3725.4,"user":"b","text":"selamlar"}"#,
+            "\n",
+            r#"{"offset_s":40000,"user":"c","text":"late"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        stdout(home, &["chat", "1", "--limit", "2"]),
+        "0:02:35  viewer_one: YAYIN BAŞLADI\n1:02:05  b: selamlar\n"
+    );
+    assert_eq!(
+        stdout(home, &["chat", "1"]).lines().last(),
+        Some("11:06:40  c: late")
+    );
+}
+
+#[test]
+fn local_file_runs_through_every_stage() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let have = |tool: &str| {
+        std::process::Command::new(tool)
+            .arg("-version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+    };
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("skipped: ffmpeg or ffprobe is not on PATH");
+        return;
+    }
+    let video = home.join("my clip.mp4");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-f", "lavfi"])
+        .args([
+            "-i",
+            "testsrc=duration=2:size=160x120:rate=10",
+            "-f",
+            "lavfi",
+        ])
+        .args([
+            "-i",
+            "sine=duration=2",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&video)
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    stdout(home, &["add", video.to_str().unwrap()]);
+    let out = stdout(home, &["run"]);
+    for stage in ["metadata", "video", "chat", "audio"] {
+        assert!(out.contains(&format!("#1 {stage} done\n")), "{out}");
+    }
+    assert!(
+        out.contains("#1 chat 100%  no chat for this source\n"),
+        "{out}"
+    );
+
+    let status = stdout(home, &["status", "1"]);
+    assert!(status.contains("  duration  0:00:02\n"), "{status}");
+    assert_eq!(status.matches(" done ").count(), 4, "{status}");
+    assert_eq!(stdout(home, &["chat", "1"]), "#1 has no chat\n");
+    assert!(home.join("data/streams/1/audio.wav").is_file());
+    assert!(!home.join("data/streams/1/source.mp4").exists());
 }

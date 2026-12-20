@@ -3,13 +3,13 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use berber_core::pipeline::Event;
 use berber_core::store::{JobStatus, Stream, StreamStatus};
 use berber_core::tools::UpdateOutcome;
-use berber_core::{Error, Paths, Pipeline, Settings, Source, Store, Tools, Worker};
+use berber_core::{Error, Paths, Pipeline, Settings, Source, Store, Tools, Worker, chat};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -39,6 +39,13 @@ enum Command {
     },
     /// Show a stream and how far each of its stages got
     Status { id: i64 },
+    /// Print a stream's chat replay
+    Chat {
+        id: i64,
+        /// Print only the first N messages
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
     /// Remove a stream and everything made from it
     Remove { id: i64 },
     /// Show or change settings
@@ -88,6 +95,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::List => list(&paths),
         Command::Run { ids } => run_streams(&paths, ids),
         Command::Status { id } => status(&paths, id),
+        Command::Chat { id, limit } => chat(&paths, id, limit),
         Command::Remove { id } => {
             open_store(&paths)?.remove_stream(id)?;
             let dir = paths.stream_dir_path(id);
@@ -245,10 +253,18 @@ enum Ended {
     Cancelled,
 }
 
+const QUIET_FOR: Duration = Duration::from_secs(15);
+
 #[derive(Default)]
 struct EventPrinter {
     ended: HashMap<i64, Ended>,
-    step: HashMap<(i64, &'static str), (u32, Option<String>)>,
+    printed: HashMap<(i64, &'static str), Printed>,
+}
+
+struct Printed {
+    step: u32,
+    message: Option<String>,
+    at: Instant,
 }
 
 impl EventPrinter {
@@ -262,11 +278,23 @@ impl EventPrinter {
                 message,
             } => {
                 let percent = (fraction * 100.0).floor() as u32;
-                let step = (percent / 10, message.clone());
-                if self.step.get(&(*stream_id, *stage)) == Some(&step) {
+                let step = percent / 10;
+                // Stages tick their message often (bytes, speed); print every 10%, and a
+                // changed message only after a quiet spell.
+                if let Some(last) = self.printed.get(&(*stream_id, *stage))
+                    && last.step == step
+                    && (last.message == *message || last.at.elapsed() < QUIET_FOR)
+                {
                     return;
                 }
-                self.step.insert((*stream_id, *stage), step);
+                self.printed.insert(
+                    (*stream_id, *stage),
+                    Printed {
+                        step,
+                        message: message.clone(),
+                        at: Instant::now(),
+                    },
+                );
                 match message {
                     Some(message) => println!("#{stream_id} {stage} {percent:>3}%  {message}"),
                     None => println!("#{stream_id} {stage} {percent:>3}%"),
@@ -332,6 +360,32 @@ fn status(paths: &Paths, id: i64) -> Result<()> {
             percent
         );
         println!("{}", line.trim_end());
+    }
+    Ok(())
+}
+
+fn chat(paths: &Paths, id: i64, limit: Option<usize>) -> Result<()> {
+    let store = open_store(paths)?;
+    store.stream(id)?.ok_or(Error::StreamNotFound(id))?;
+    let path = paths.chat_path(id);
+    if !path.exists() {
+        let fetched = store
+            .jobs(id)?
+            .iter()
+            .any(|job| job.stage == "chat" && job.status == JobStatus::Done);
+        if fetched {
+            println!("#{id} has no chat");
+            return Ok(());
+        }
+        bail!("the chat of #{id} has not been fetched yet; run `berber run {id}`");
+    }
+    for message in chat::read(&path, limit)? {
+        println!(
+            "{}  {}: {}",
+            hms(message.offset_s),
+            message.user,
+            message.text
+        );
     }
     Ok(())
 }

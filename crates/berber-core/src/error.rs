@@ -90,6 +90,26 @@ pub enum Error {
     ToolOutput { tool: crate::Tool, message: String },
     #[error("cancelled")]
     Cancelled,
+    #[error("the video file {0} is gone; put it back, or remove the stream and add it again")]
+    VideoMissing(PathBuf),
+    #[error(
+        "not enough free disk space in {dir}: this stream needs about {needed}, but only {available} is free",
+        needed = crate::paths::human_bytes(*needed),
+        available = crate::paths::human_bytes(*available)
+    )]
+    NotEnoughSpace {
+        dir: PathBuf,
+        needed: u64,
+        available: u64,
+    },
+    #[error("could not fetch chat from Twitch: {0}")]
+    Chat(String),
+    #[error("{path}:{line}: {source}")]
+    ChatFile {
+        path: PathBuf,
+        line: usize,
+        source: serde_json::Error,
+    },
     #[error("invalid tools manifest {path}: {source}")]
     ManifestParse {
         path: PathBuf,

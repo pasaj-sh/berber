@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Error, Paths, Result};
 
-mod download;
+pub(crate) mod download;
 
 pub use download::Progress;
 use download::{ArchiveKind, Client, Release};

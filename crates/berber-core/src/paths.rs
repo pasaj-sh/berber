@@ -3,7 +3,12 @@ use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 
-use crate::{Error, Result};
+use crate::store::Stream;
+use crate::{Error, Result, Source};
+
+const VIDEO_FILE: &str = "source.mp4";
+const CHAT_FILE: &str = "chat.jsonl";
+const AUDIO_FILE: &str = "audio.wav";
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -59,6 +64,25 @@ impl Paths {
         self.data_dir.join("streams").join(stream_id.to_string())
     }
 
+    /// The stream's video: the user's own file for a local source, otherwise the
+    /// download in the stream folder.
+    pub fn video_path(&self, stream: &Stream) -> PathBuf {
+        match &stream.source {
+            Source::File(path) => path.clone(),
+            Source::Twitch { .. } => self.stream_dir_path(stream.id).join(VIDEO_FILE),
+        }
+    }
+
+    /// Missing when the source has no chat, or it has not been fetched yet.
+    pub fn chat_path(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(CHAT_FILE)
+    }
+
+    /// 16 kHz mono 16-bit PCM, the input whisper.cpp expects.
+    pub fn audio_path(&self, stream_id: i64) -> PathBuf {
+        self.stream_dir_path(stream_id).join(AUDIO_FILE)
+    }
+
     pub fn models_dir(&self) -> Result<PathBuf> {
         create(self.data_dir.join("models"))
     }
@@ -71,6 +95,28 @@ impl Paths {
 pub(crate) fn create(dir: PathBuf) -> Result<PathBuf> {
     fs::create_dir_all(&dir).map_err(Error::io(&dir))?;
     Ok(dir)
+}
+
+/// Bytes free for this user on the volume holding `dir`.
+pub fn available_space(dir: &Path) -> Result<u64> {
+    fs4::available_space(dir).map_err(Error::io(dir))
+}
+
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    if value < 1000.0 {
+        return format!("{bytes} B");
+    }
+    let mut unit = "";
+    for next in UNITS {
+        value /= 1000.0;
+        unit = next;
+        if value < 1000.0 {
+            break;
+        }
+    }
+    format!("{value:.1} {unit}")
 }
 
 #[cfg(test)]
@@ -90,5 +136,31 @@ mod tests {
         assert!(stream.is_dir());
         assert!(paths.models_dir().unwrap().is_dir());
         assert!(paths.tools_dir().unwrap().is_dir());
+        assert!(available_space(home.path()).unwrap() > 0);
+    }
+
+    #[test]
+    fn stream_files() {
+        let paths = Paths::portable("/berber");
+        let mut stream = crate::Store::open_in_memory()
+            .unwrap()
+            .add_stream(&Source::Twitch { vod_id: "1".into() })
+            .unwrap()
+            .stream;
+        let dir = Path::new("/berber/data/streams/1");
+        assert_eq!(paths.video_path(&stream), dir.join("source.mp4"));
+        assert_eq!(paths.chat_path(1), dir.join("chat.jsonl"));
+        assert_eq!(paths.audio_path(1), dir.join("audio.wav"));
+
+        stream.source = Source::File("/videos/vod.mkv".into());
+        assert_eq!(paths.video_path(&stream), Path::new("/videos/vod.mkv"));
+    }
+
+    #[test]
+    fn human_sizes() {
+        assert_eq!(human_bytes(999), "999 B");
+        assert_eq!(human_bytes(1_500), "1.5 KB");
+        assert_eq!(human_bytes(8_160_000_000), "8.2 GB");
+        assert_eq!(human_bytes(2_000_000_000_000), "2.0 TB");
     }
 }

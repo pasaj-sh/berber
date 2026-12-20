@@ -9,7 +9,7 @@ use tempfile::NamedTempFile;
 
 use crate::{Error, Result};
 
-const USER_AGENT: &str = concat!("berber/", env!("CARGO_PKG_VERSION"));
+pub(crate) const USER_AGENT: &str = concat!("berber/", env!("CARGO_PKG_VERSION"));
 const MAX_DOWNLOAD: u64 = 1 << 30;
 
 /// Receives download progress. `total` is `None` when the server does not send a length.

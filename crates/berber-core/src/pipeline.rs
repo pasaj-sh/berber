@@ -1,20 +1,28 @@
 //! The stages that turn an added stream into shorts, run one after another in the background.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::store::{JobStatus, Stream, StreamInfo, StreamStatus};
 use crate::{Error, Paths, Result, Settings, Store, Tool, Tools};
 
+mod audio;
+mod chat;
 mod metadata;
+mod video;
 mod worker;
 
+pub(crate) use audio::AUDIO_BYTES_PER_SECOND;
+pub use audio::Audio;
+pub use chat::Chat;
 pub use metadata::Metadata;
+pub use video::Video;
 pub use worker::Worker;
 
 pub trait Stage: Send + Sync {
@@ -110,7 +118,12 @@ pub struct Pipeline {
 
 impl Pipeline {
     pub fn standard() -> Self {
-        Self::new(vec![Box::new(Metadata)])
+        Self::new(vec![
+            Box::new(Metadata),
+            Box::new(Video),
+            Box::new(Chat),
+            Box::new(Audio),
+        ])
     }
 
     pub fn new(stages: Vec<Box<dyn Stage>>) -> Self {
@@ -239,6 +252,10 @@ impl StageContext<'_> {
         self.env.store
     }
 
+    pub fn paths(&self) -> &Paths {
+        self.env.paths
+    }
+
     pub fn settings(&self) -> &Settings {
         self.env.settings
     }
@@ -297,53 +314,125 @@ impl StageContext<'_> {
         if output.status.success() {
             return Ok(output.stdout);
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let message = stderr
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .map(|line| line.strip_prefix("ERROR: ").unwrap_or(line).to_string())
-            .unwrap_or_else(|| output.status.to_string());
-        Err(Error::ToolFailed { tool, message })
+        Err(tool_failed(tool, output.status, &output.stderr))
     }
 
-    pub fn output(&self, command: &mut Command) -> Result<Output> {
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        // Own process group, so a terminal Ctrl-C reaches berber only and the
-        // child stops through cancellation rather than failing the stage first.
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(command, 0);
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(command, 0x0000_0200);
-
-        let program = PathBuf::from(command.get_program());
-        let mut child = command.spawn().map_err(Error::io(&program))?;
-        let stdout = child.stdout.take().map(drain);
+    /// Like [`run_tool`](Self::run_tool), but hands each line of stdout to `on_line` as it
+    /// arrives instead of collecting it. An error from `on_line` stops the tool.
+    pub fn run_tool_lines(
+        &mut self,
+        tool: Tool,
+        command: &mut Command,
+        mut on_line: impl FnMut(&mut Self, &str) -> Result<()>,
+    ) -> Result<()> {
+        let (mut child, program) = spawn(command)?;
+        let stdout = child.stdout.take().map(BufReader::new);
         let stderr = child.stderr.take().map(drain);
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(Error::io(&program))? {
-                break status;
-            }
+        let (lines_tx, lines) = mpsc::channel();
+        if let Some(mut stdout) = stdout {
+            thread::spawn(move || {
+                let mut line = Vec::new();
+                while matches!(stdout.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                    let text = String::from_utf8_lossy(&line);
+                    if lines_tx.send(text.trim_end().to_string()).is_err() {
+                        break;
+                    }
+                    line.clear();
+                }
+            });
+        }
+        loop {
             if self.cancelled() {
                 kill(&mut child);
                 return Err(Error::Cancelled);
             }
-            thread::sleep(Duration::from_millis(50));
-        };
-        let collect = |reader: Option<thread::JoinHandle<Vec<u8>>>| {
-            reader
-                .and_then(|reader| reader.join().ok())
-                .unwrap_or_default()
-        };
+            match lines.recv_timeout(POLL) {
+                Ok(line) => {
+                    if let Err(err) = on_line(self, &line) {
+                        kill(&mut child);
+                        return Err(err);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let status = self.wait(&mut child, &program)?;
+        if status.success() {
+            return Ok(());
+        }
+        Err(tool_failed(tool, status, &collect(stderr)))
+    }
+
+    pub fn output(&self, command: &mut Command) -> Result<Output> {
+        let (mut child, program) = spawn(command)?;
+        let stdout = child.stdout.take().map(drain);
+        let stderr = child.stderr.take().map(drain);
+        let status = self.wait(&mut child, &program)?;
         Ok(Output {
             status,
             stdout: collect(stdout),
             stderr: collect(stderr),
         })
     }
+
+    fn wait(&self, child: &mut Child, program: &Path) -> Result<ExitStatus> {
+        loop {
+            if let Some(status) = child.try_wait().map_err(Error::io(program))? {
+                return Ok(status);
+            }
+            if self.cancelled() {
+                kill(child);
+                return Err(Error::Cancelled);
+            }
+            thread::sleep(POLL);
+        }
+    }
+}
+
+const POLL: Duration = Duration::from_millis(50);
+
+/// How often stages pass on progress from tools that print a line per chunk.
+pub(crate) const REPORT_EVERY: Duration = Duration::from_millis(500);
+
+/// `h:mm:ss`
+pub(crate) fn clock(seconds: f64) -> String {
+    let total = seconds.max(0.0) as u64;
+    format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
+}
+
+fn spawn(command: &mut Command) -> Result<(Child, PathBuf)> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Own process group, so a terminal Ctrl-C reaches berber only and the
+    // child stops through cancellation rather than failing the stage first.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(command, 0x0000_0200);
+
+    let program = PathBuf::from(command.get_program());
+    let child = command.spawn().map_err(Error::io(&program))?;
+    Ok((child, program))
+}
+
+fn tool_failed(tool: Tool, status: ExitStatus, stderr: &[u8]) -> Error {
+    let stderr = String::from_utf8_lossy(stderr);
+    let message = stderr
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map(|line| line.strip_prefix("ERROR: ").unwrap_or(line).to_string())
+        .unwrap_or_else(|| status.to_string());
+    Error::ToolFailed { tool, message }
+}
+
+fn collect(reader: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    reader
+        .and_then(|reader| reader.join().ok())
+        .unwrap_or_default()
 }
 
 /// Kills the whole process group: the yt-dlp release binary unpacks itself and runs
@@ -453,6 +542,16 @@ mod tests {
                 tools,
                 settings: Settings::default(),
             }
+        }
+
+        fn with_system_tools() -> Self {
+            let mut harness = Self::new();
+            harness.tools = Tools::with(
+                harness._home.path().join("tools"),
+                std::env::var_os("PATH"),
+                Platform::current(),
+            );
+            harness
         }
 
         fn env(&self) -> Env<'_> {
@@ -765,6 +864,131 @@ mod tests {
         );
         assert_eq!(fractions.first(), Some(&0.0));
         assert!(fractions.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    #[test]
+    fn local_file_runs_every_stage_in_place() {
+        let h = Harness::with_system_tools();
+        if h.tools.locate(Tool::Ffmpeg).is_none() || h.tools.locate(Tool::Ffprobe).is_none() {
+            eprintln!("skipped: ffmpeg or ffprobe is not on PATH");
+            return;
+        }
+        let videos = tempfile::tempdir().unwrap();
+        let video = videos.path().join("clip.mp4");
+        let made = Command::new(h.tools.locate(Tool::Ffmpeg).unwrap().path)
+            .args(["-nostdin", "-loglevel", "error", "-f", "lavfi"])
+            .args([
+                "-i",
+                "testsrc=duration=2:size=160x120:rate=10",
+                "-f",
+                "lavfi",
+            ])
+            .args(["-i", "sine=duration=2:sample_rate=44100", "-c:v", "libx264"])
+            .args(["-c:a", "aac", "-shortest"])
+            .arg(&video)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let source = Source::parse(video.to_str().unwrap()).unwrap();
+        let id = h.store.add_stream(&source).unwrap().stream.id;
+        let pipeline = Pipeline::standard();
+        let (outcome, events) = h.run(&pipeline, id, &Cancel::default());
+        assert_eq!(outcome, Outcome::Done, "{events:?}");
+        assert!(events.contains(&Event::Progress {
+            stream_id: id,
+            stage: "chat",
+            fraction: 1.0,
+            message: Some("no chat for this source".into()),
+        }));
+        let stream = h.store.stream(id).unwrap().unwrap();
+        assert_eq!(stream.title.as_deref(), Some("clip"));
+        assert!((stream.duration_s.unwrap() - 2.0).abs() < 0.1, "{stream:?}");
+        assert_eq!(h.paths.video_path(&stream), video.canonicalize().unwrap());
+
+        let dir = h.paths.stream_dir_path(id);
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        assert_eq!(
+            files,
+            ["audio.wav"],
+            "the video is not copied and there is no chat"
+        );
+
+        let wav = std::fs::read(h.paths.audio_path(id)).unwrap();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        let u16_at = |at: usize| u16::from_le_bytes([wav[at], wav[at + 1]]);
+        let u32_at = |at: usize| u32::from_le_bytes(wav[at..at + 4].try_into().unwrap());
+        assert_eq!(u16_at(20), 1, "PCM");
+        assert_eq!(u16_at(22), 1, "mono");
+        assert_eq!(u32_at(24), 16_000);
+        assert_eq!(u16_at(34), 16);
+        let seconds = (wav.len() - 44) as f64 / AUDIO_BYTES_PER_SECOND;
+        assert!((seconds - 2.0).abs() < 0.1, "{seconds} s of audio");
+
+        std::fs::remove_file(&video).unwrap();
+        for stage in ["video", "audio"] {
+            h.store
+                .set_job_status(id, stage, JobStatus::Pending, None)
+                .unwrap();
+        }
+        let (outcome, _) = h.run(&pipeline, id, &Cancel::default());
+        let Outcome::Failed { stage, error } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(stage, "video");
+        assert!(error.contains("clip.mp4 is gone"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_lines_arrive_as_printed_and_cancel_stops_the_tool() {
+        let h = Harness::new();
+        let id = h.add("1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = lines.clone();
+        let cancel = Cancel::default();
+        let trigger = cancel.clone();
+        let pipeline = Pipeline::new(vec![fake("a", &log, move |ctx| {
+            let started = Instant::now();
+            let result = ctx.run_tool_lines(
+                Tool::Ffmpeg,
+                Command::new("sh").args(["-c", "echo one; printf 'two\\r\\n'; sleep 30"]),
+                |_, line| {
+                    seen.lock().unwrap().push(line.to_string());
+                    if line == "two" {
+                        trigger.cancel();
+                    }
+                    Ok(())
+                },
+            );
+            assert!(started.elapsed() < Duration::from_secs(10));
+            result
+        })]);
+        let (outcome, _) = h.run(&pipeline, id, &cancel);
+        assert_eq!(outcome, Outcome::Cancelled { stage: "a" });
+        assert_eq!(*lines.lock().unwrap(), ["one", "two"]);
+
+        let pipeline = Pipeline::new(vec![fake("b", &log, |ctx| {
+            ctx.run_tool_lines(
+                Tool::Ffmpeg,
+                Command::new("sh").args(["-c", "echo out; echo bad >&2; exit 3"]),
+                |_, _| Ok(()),
+            )
+        })]);
+        let (outcome, _) = h.run(&pipeline, id, &Cancel::default());
+        assert_eq!(
+            outcome,
+            Outcome::Failed {
+                stage: "b",
+                error: "ffmpeg failed: bad".into()
+            }
+        );
     }
 
     #[test]

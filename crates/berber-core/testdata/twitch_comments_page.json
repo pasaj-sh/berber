@@ -1,0 +1,199 @@
+[
+ {
+  "data": {
+   "video": {
+    "id": "1234567890",
+    "creator": {
+     "id": "1000000004",
+     "channel": {
+      "id": "1000000004",
+      "__typename": "Channel"
+     },
+     "__typename": "User"
+    },
+    "comments": {
+     "edges": [
+      {
+       "cursor": "eyJpZCI6ImU0YmVmZjMzLTU4MmUtNDI5Ni05MGI2LWE5MDIyZmJmMDY1NyIsImhrIjoiYnJvYWRjYXN0OjMyMjU5MjU4MzAwMSIsInNrIjoiQUFBQnVQZ29TVUFZN3NOTEYxZk1RQSJ9",
+       "node": {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "commenter": {
+         "id": "1000000002",
+         "login": "viewer_one",
+         "displayName": "viewer_one",
+         "__typename": "User"
+        },
+        "contentOffsetSeconds": 155,
+        "createdAt": "2026-12-06T19:44:49.874Z",
+        "message": {
+         "fragments": [
+          {
+           "emote": null,
+           "text": "YAYIN BAŞLADI",
+           "__typename": "VideoCommentMessageFragment"
+          }
+         ],
+         "userBadges": [
+          {
+           "id": "c3Vic2NyaWJlcjszOw==",
+           "setID": "subscriber",
+           "version": "3",
+           "__typename": "Badge"
+          }
+         ],
+         "userColor": "#DAA520",
+         "__typename": "VideoCommentMessage"
+        },
+        "__typename": "VideoComment"
+       },
+       "__typename": "VideoCommentEdge"
+      },
+      {
+       "cursor": "eyJpZCI6ImU0YmVmZjMzLTU4MmUtNDI5Ni05MGI2LWE5MDIyZmJmMDY1NyIsImhrIjoiYnJvYWRjYXN0OjMyMjU5MjU4MzAwMSIsInNrIjoiQUFBQnVQZ29TVUFZN3NOTEYxZk1RQSJ9",
+       "node": {
+        "id": "00000000-0000-4000-8000-000000000002",
+        "commenter": {
+         "id": "1000000003",
+         "login": "viewer_mod",
+         "displayName": "viewer_mod",
+         "__typename": "User"
+        },
+        "contentOffsetSeconds": 155,
+        "createdAt": "2026-12-06T19:44:50.056Z",
+        "message": {
+         "fragments": [
+          {
+           "emote": null,
+           "text": "has been a moderator for 48 months! Moderatörlükteki 4. yılımı kutluyorum!",
+           "__typename": "VideoCommentMessageFragment"
+          }
+         ],
+         "userBadges": [
+          {
+           "id": "bW9kZXJhdG9yOzE7",
+           "setID": "moderator",
+           "version": "1",
+           "__typename": "Badge"
+          },
+          {
+           "id": "cHJlbWl1bTsxOw==",
+           "setID": "premium",
+           "version": "1",
+           "__typename": "Badge"
+          }
+         ],
+         "userColor": "#FF69B4",
+         "__typename": "VideoCommentMessage"
+        },
+        "__typename": "VideoComment"
+       },
+       "__typename": "VideoCommentEdge"
+      },
+      {
+       "cursor": "eyJpZCI6ImU0YmVmZjMzLTU4MmUtNDI5Ni05MGI2LWE5MDIyZmJmMDY1NyIsImhrIjoiYnJvYWRjYXN0OjMyMjU5MjU4MzAwMSIsInNrIjoiQUFBQnVQZ29TVUFZN3NOTEYxZk1RQSJ9",
+       "node": {
+        "id": "00000000-0000-4000-8000-000000000003",
+        "commenter": {
+         "id": "1000000002",
+         "login": "viewer_one",
+         "displayName": "viewer_one",
+         "__typename": "User"
+        },
+        "contentOffsetSeconds": 171,
+        "createdAt": "2026-12-06T19:45:06.026Z",
+        "message": {
+         "fragments": [
+          {
+           "emote": {
+            "id": "emotesv2_00000000000000000000000000000001;0;10",
+            "emoteID": "emotesv2_00000000000000000000000000000001",
+            "from": 0,
+            "__typename": "EmbeddedEmote"
+           },
+           "text": "streamerDance",
+           "__typename": "VideoCommentMessageFragment"
+          },
+          {
+           "emote": null,
+           "text": " ",
+           "__typename": "VideoCommentMessageFragment"
+          },
+          {
+           "emote": {
+            "id": "emotesv2_00000000000000000000000000000001;12;22",
+            "emoteID": "emotesv2_00000000000000000000000000000001",
+            "from": 12,
+            "__typename": "EmbeddedEmote"
+           },
+           "text": "streamerDance",
+           "__typename": "VideoCommentMessageFragment"
+          }
+         ],
+         "userBadges": [
+          {
+           "id": "c3Vic2NyaWJlcjszOw==",
+           "setID": "subscriber",
+           "version": "3",
+           "__typename": "Badge"
+          }
+         ],
+         "userColor": "#DAA520",
+         "__typename": "VideoCommentMessage"
+        },
+        "__typename": "VideoComment"
+       },
+       "__typename": "VideoCommentEdge"
+      },
+      {
+       "cursor": "eyJpZCI6ImU0YmVmZjMzLTU4MmUtNDI5Ni05MGI2LWE5MDIyZmJmMDY1NyIsImhrIjoiYnJvYWRjYXN0OjMyMjU5MjU4MzAwMSIsInNrIjoiQUFBQnVQZ29TVUFZN3NOTEYxZk1RQSJ9",
+       "node": {
+        "id": "00000000-0000-4000-8000-000000000004",
+        "commenter": {
+         "id": "1000000001",
+         "login": "viewer_three",
+         "displayName": "viewer_three",
+         "__typename": "User"
+        },
+        "contentOffsetSeconds": 480,
+        "createdAt": "2026-12-06T19:50:14.848Z",
+        "message": {
+         "fragments": [
+          {
+           "emote": null,
+           "text": "selamlar",
+           "__typename": "VideoCommentMessageFragment"
+          }
+         ],
+         "userBadges": [
+          {
+           "id": "c3Vic2NyaWJlcjszOw==",
+           "setID": "subscriber",
+           "version": "3",
+           "__typename": "Badge"
+          }
+         ],
+         "userColor": null,
+         "__typename": "VideoCommentMessage"
+        },
+        "__typename": "VideoComment"
+       },
+       "__typename": "VideoCommentEdge"
+      }
+     ],
+     "pageInfo": {
+      "hasNextPage": true,
+      "hasPreviousPage": false,
+      "__typename": "PageInfo"
+     },
+     "__typename": "VideoCommentConnection"
+    },
+    "__typename": "Video"
+   }
+  },
+  "extensions": {
+   "durationMilliseconds": 59,
+   "requestID": "01MAA2DXZ9FA6Y1ZTBAQPHAW8M",
+   "operationName": "VideoCommentsByOffsetOrCursor"
+  }
+ }
+]

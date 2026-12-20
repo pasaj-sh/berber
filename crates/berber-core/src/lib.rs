@@ -3,9 +3,11 @@
 #[macro_use]
 mod text_enum;
 
+pub mod chat;
 mod error;
 pub mod paths;
 pub mod pipeline;
+pub mod platform;
 pub mod settings;
 pub mod source;
 pub mod store;
