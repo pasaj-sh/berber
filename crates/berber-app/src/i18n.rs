@@ -1,0 +1,739 @@
+//! Every word the app shows, in Turkish and English.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use berber_core::framing::Layout;
+use berber_core::learn::Lesson;
+use berber_core::settings::{Language, Llm, Profile};
+use berber_core::store::{RejectReason, ShortStatus};
+use berber_core::{ErrorKind, Message};
+
+use crate::format::{clock, seconds};
+
+static LANG: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Tr,
+    En,
+}
+
+pub fn set_language(language: Language) {
+    let value = match language {
+        Language::Turkish => 0,
+        Language::English => 1,
+    };
+    LANG.store(value, Ordering::Relaxed);
+}
+
+pub fn lang() -> Lang {
+    match LANG.load(Ordering::Relaxed) {
+        0 => Lang::Tr,
+        _ => Lang::En,
+    }
+}
+
+fn pick<T>(tr: T, en: T) -> T {
+    match lang() {
+        Lang::Tr => tr,
+        Lang::En => en,
+    }
+}
+
+macro_rules! keys {
+    ($($name:ident => $tr:literal, $en:literal;)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum K {
+            $($name),+
+        }
+
+        impl K {
+            #[cfg(test)]
+            const ALL: &[K] = &[$(K::$name),+];
+
+            fn words(self) -> (&'static str, &'static str) {
+                match self {
+                    $(K::$name => ($tr, $en)),+
+                }
+            }
+        }
+    };
+}
+
+keys! {
+    AppTitle => "Berber", "Berber";
+    WindowMinimize => "Simge durumuna küçült", "Minimize";
+    WindowMaximize => "Ekranı kapla", "Maximize";
+    WindowRestore => "Önceki boyuta getir", "Restore";
+    WindowClose => "Kapat", "Close";
+    NavStreams => "Yayınlar", "Streams";
+    NavReview => "İnceleme", "Review";
+    NavApproved => "Onaylananlar", "Approved";
+    NavBrand => "Marka kiti", "Brand kit";
+    NavSettings => "Ayarlar", "Settings";
+    ComingSoon => "Yakında", "Coming soon";
+    ComingSoonBody => "Bu ekran henüz hazır değil.", "This screen is not ready yet.";
+
+    AddPlaceholder => "Twitch yayın linkini ya da video dosyasının yolunu yapıştır",
+        "Paste a Twitch VOD link or the path to a video file";
+    Add => "Ekle", "Add";
+    DropHint => "ya da bir video dosyasını (OBS kaydı, mp4, mkv) buraya sürükle",
+        "or drag a video file (OBS recording, mp4, mkv) here";
+    ChooseFile => "Dosya seç", "Choose a file";
+    ChooseFilePrompt => "Video dosyası seç", "Choose a video file";
+    ColStream => "Yayın", "Stream";
+    ColSource => "Kaynak", "Source";
+    ColLength => "Süre", "Length";
+    ColStatus => "Durum", "Status";
+    SourceFile => "Dosya", "File";
+    LocalFile => "yerel dosya", "local file";
+    StatusQueued => "Sırada", "Queued";
+    StatusInReview => "İncelemede", "In review";
+    StatusDone => "Bitti", "Done";
+    StatusFailed => "Hata", "Failed";
+    StatusWaiting => "Bekliyor", "Waiting";
+    Retry => "Tekrar dene", "Try again";
+    Start => "Başlat", "Start";
+    NoStreams => "Henüz yayın yok. Bir Twitch linki yapıştır ya da bir video dosyası sürükle.",
+        "No streams yet. Paste a Twitch link or drag a video file here.";
+    WorkerDown => "Arka plan işleyicisi başlamadı; yayınlar işlenmeyecek.",
+        "The background worker did not start; streams will not be processed.";
+
+    Shorts => "Shorts", "Shorts";
+    FilterAll => "Tümü", "All";
+    FilterPending => "Bekleyen", "Pending";
+    FilterApproved => "Onaylı", "Approved";
+    FilterRejected => "Reddedilen", "Rejected";
+    NoShortsHere => "Bu filtrede short yok.", "No shorts in this filter.";
+    NothingToReview => "İncelenecek yayın yok", "Nothing to review";
+    NothingToReviewBody => "Bir yayın işlendiğinde shortları burada görürsün.",
+        "Once a stream is processed, its shorts show up here.";
+    AllDecided => "Bu yayında karar bekleyen short kalmadı.", "Every short of this stream is decided.";
+    Back5 => "−5 sn", "−5 s";
+    Forward5 => "+5 sn", "+5 s";
+    Title => "Başlık", "Title";
+    Description => "Açıklama", "Description";
+    Layout => "Yerleşim", "Layout";
+    WhyPicked => "Neden seçildi", "Why it was picked";
+    ChatAnswered => "Cevapladığı mesaj", "The message it answers";
+    Reject => "Reddet", "Reject";
+    Approve => "Onayla", "Approve";
+    Undo => "Kararı geri al", "Undo the decision";
+    RejectWhy => "Neden reddediyorsun?", "Why are you rejecting it?";
+    RejectExplain => "Berber bunu bu kanalın profiline yazar; sonraki yayınlarda seçimleri buna göre yapar.",
+        "Berber notes this for the channel and picks the next streams' shorts with it in mind.";
+    RejectNote => "Kendi notun (isteğe bağlı)", "Your own note (optional)";
+    RejectPlain => "Nedensiz reddet", "Reject without a reason";
+    Cancel => "Vazgeç", "Cancel";
+    PreviewSource => "Henüz render edilmedi: kaynak videodan önizleme",
+        "Not rendered yet: previewing the source video";
+    PlayerFailed => "Video açılamadı", "Could not open the video";
+    ShortcutHint => "J / K önceki · sonraki   ·   Space oynat   ·   M ses   ·   A onayla   ·   X reddet",
+        "J / K previous · next   ·   Space play   ·   M mute   ·   A approve   ·   X reject";
+    RejectHint => "1–6 neden seç   ·   Enter reddet   ·   Esc vazgeç",
+        "1–6 pick a reason   ·   Enter reject   ·   Esc cancel";
+    ClaudeCode => "Claude Code", "Claude Code";
+    ApiKey => "API anahtarı", "API key";
+}
+
+pub fn t(key: K) -> &'static str {
+    let (tr, en) = key.words();
+    pick(tr, en)
+}
+
+pub fn profile(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Software => pick("Yazılım", "Software"),
+        Profile::JustChatting => pick("Sohbet", "Just chatting"),
+        Profile::Gaming => pick("Oyun", "Gaming"),
+        Profile::Mixed => pick("Karışık", "Mixed"),
+    }
+}
+
+pub fn llm(llm: Llm) -> &'static str {
+    match llm {
+        Llm::ClaudeCode => t(K::ClaudeCode),
+        Llm::ApiKey => t(K::ApiKey),
+    }
+}
+
+pub fn profile_line(p: Profile) -> String {
+    pick(
+        format!("Profil: {}", profile(p)),
+        format!("Profile: {}", profile(p)),
+    )
+}
+
+pub fn llm_line(l: Llm) -> String {
+    format!("LLM: {}", llm(l))
+}
+
+pub fn layout(layout: Layout) -> &'static str {
+    match layout {
+        Layout::FaceScreen => pick("Yüz + ekran", "Face + screen"),
+        Layout::Face => pick("Sadece yüz", "Face only"),
+        Layout::Screen => pick("Sadece ekran", "Screen only"),
+        Layout::Game => pick("Oyun", "Game"),
+    }
+}
+
+pub fn reason(reason: RejectReason) -> &'static str {
+    match reason {
+        RejectReason::TooLong => pick("Çok uzun", "Too long"),
+        RejectReason::Boring => pick("Konu ilginç değil", "Boring"),
+        RejectReason::CutBadly => pick("Başı ya da sonu kesik", "Cut off at the start or end"),
+        RejectReason::Personal => pick("Kişisel / özel", "Too personal"),
+        RejectReason::BadAv => pick("Ses ya da görüntü kötü", "Bad picture or sound"),
+        RejectReason::Other => pick("Başka", "Something else"),
+    }
+}
+
+pub fn short_status(status: ShortStatus) -> &'static str {
+    match status {
+        ShortStatus::Pending => pick("karar bekliyor", "awaiting a decision"),
+        ShortStatus::Approved => pick("onaylandı", "approved"),
+        ShortStatus::Rejected => pick("reddedildi", "rejected"),
+    }
+}
+
+pub fn status_line(status: &str) -> String {
+    pick(format!("Durum: {status}"), format!("Status: {status}"))
+}
+
+pub fn stage(stage: &str) -> &'static str {
+    match stage {
+        "metadata" => pick("Bilgiler", "Details"),
+        "video" => pick("İndirme", "Download"),
+        "chat" => pick("Chat geçmişi", "Chat replay"),
+        "audio" => pick("Ses ayırma", "Audio"),
+        "transcript" => pick("Transkript", "Transcript"),
+        "signals" => pick("Sinyaller", "Signals"),
+        "moments" => pick("Konu bulma", "Finding moments"),
+        "shorts" => pick("Kesme ve puanlama", "Cutting and scoring"),
+        "framing" => pick("Kadraj", "Framing"),
+        "layout" => pick("Yerleşim", "Layout"),
+        "render" => pick("Altyazı ve render", "Captions and render"),
+        _ => pick("İşleniyor", "Processing"),
+    }
+}
+
+pub fn streams_summary(streams: usize, shorts: usize, disk: Option<u64>) -> String {
+    let mut text = pick(
+        format!("{streams} yayın · {shorts} short"),
+        format!("{streams} streams · {shorts} shorts"),
+    );
+    if let Some(bytes) = disk {
+        let size = berber_core::paths::human_bytes(bytes);
+        text.push_str(&pick(
+            format!(" · disk {size}"),
+            format!(" · {size} on disk"),
+        ));
+    }
+    text
+}
+
+pub fn shorts_decided(total: usize, decided: usize) -> String {
+    pick(
+        format!("{total} short · {decided} karar verildi"),
+        format!("{total} shorts · {decided} decided"),
+    )
+}
+
+pub fn shorts_done(approved: usize, rejected: usize) -> String {
+    if approved + rejected == 0 {
+        return pick("short çıkmadı", "no shorts").into();
+    }
+    pick(
+        format!("{approved} short onaylandı · {rejected} reddedildi"),
+        format!("{approved} approved · {rejected} rejected"),
+    )
+}
+
+pub fn decided_of(decided: usize, total: usize) -> String {
+    pick(
+        format!("{decided} / {total} karar verildi"),
+        format!("{decided} of {total} decided"),
+    )
+}
+
+pub fn short_meta(number: i64, duration: f64, score: Option<f64>) -> String {
+    let score = score
+        .map(crate::format::score)
+        .unwrap_or_else(|| "–".into());
+    pick(
+        format!("{number:02} · {} · puan {score}", seconds(duration)),
+        format!("{number:02} · {} · score {score}", seconds(duration)),
+    )
+}
+
+pub fn rejected_meta(reason: RejectReason) -> String {
+    pick(
+        format!("reddedildi · {}", self::reason(reason)),
+        format!("rejected · {}", self::reason(reason)),
+    )
+}
+
+pub fn short_of(index: usize, total: usize) -> String {
+    format!("Short {index:02} / {total:02}")
+}
+
+pub fn start_at(at: f64) -> String {
+    pick(
+        format!("Başlangıç {}", clock(at)),
+        format!("Start {}", clock(at)),
+    )
+}
+
+pub fn end_at(at: f64) -> String {
+    pick(format!("Bitiş {}", clock(at)), format!("End {}", clock(at)))
+}
+
+pub fn in_stream(from: f64, to: f64) -> String {
+    pick(
+        format!("Yayında {} – {}", clock(from), clock(to)),
+        format!("In the stream {} – {}", clock(from), clock(to)),
+    )
+}
+
+pub fn added(id: i64) -> String {
+    pick(
+        format!("#{id} eklendi ve sıraya alındı."),
+        format!("Added #{id} and queued it."),
+    )
+}
+
+pub fn already_added(id: i64) -> String {
+    pick(
+        format!("Bu yayın zaten ekli (#{id})."),
+        format!("This stream is already added (#{id})."),
+    )
+}
+
+pub fn noted(reason: RejectReason) -> String {
+    pick(
+        format!("Not alındı: {}", self::reason(reason)),
+        format!("Noted: {}", self::reason(reason)),
+    )
+}
+
+const MONTHS_TR: [&str; 12] = [
+    "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
+];
+const MONTHS_EN: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// `2026-12-12T…` as "12 Ara".
+pub fn day(timestamp: &str) -> String {
+    let month = timestamp.get(5..7).and_then(|m| m.parse::<usize>().ok());
+    let day = timestamp.get(8..10).and_then(|d| d.parse::<u32>().ok());
+    match (month, day) {
+        (Some(month @ 1..=12), Some(day)) => {
+            let months = pick(MONTHS_TR, MONTHS_EN);
+            format!("{day} {}", months[month - 1])
+        }
+        _ => timestamp.to_string(),
+    }
+}
+
+pub fn lesson(lesson: &Lesson) -> String {
+    match lesson {
+        Lesson::MaxLength { seconds, was, .. } => pick(
+            format!("Bundan sonra shortlar en fazla {seconds:.0} sn olacak ({was:.0} sn yerine)."),
+            format!("Shorts will be at most {seconds:.0} s from now on (instead of {was:.0} s)."),
+        ),
+        Lesson::Boring {
+            min_score: Some((score, was)),
+            ..
+        } => pick(
+            format!(
+                "Bundan sonra en az {score} puan gerekecek ({was} yerine) ve ilk saniyelerde dikkat çeken anlar aranacak."
+            ),
+            format!(
+                "Shorts now need a score of {score} (instead of {was}) and a hook in the first seconds."
+            ),
+        ),
+        Lesson::Boring {
+            min_score: None, ..
+        } => pick(
+            "Bundan sonra ilk saniyelerde dikkat çeken anlar aranacak.".into(),
+            "From now on, shorts need a hook in the first seconds.".into(),
+        ),
+        Lesson::Padding { seconds, .. } => pick(
+            format!(
+                "Her shortun başına ve sonuna {seconds:.1} sn eklenecek; kesimler cümle sınırlarına oturtulacak."
+            ),
+            format!("{seconds:.1} s more at both ends of each short, cut at whole sentences."),
+        ),
+        Lesson::Avoid { topics, .. } => pick(
+            format!(
+                "Şu konular bundan sonra önerilmeyecek: {}.",
+                topics.join(", ")
+            ),
+            format!(
+                "Topics like these will not be suggested again: {}.",
+                topics.join(", ")
+            ),
+        ),
+        Lesson::Notes { count } => pick(
+            format!("{count} ret notu Claude'a olduğu gibi iletilecek."),
+            format!("{count} rejection notes will reach Claude as written."),
+        ),
+        Lesson::NotesLeftOut { count } => pick(
+            format!(
+                "{count} ret notu iletilmeyecek (notlardan öğrenme kapalı ya da not çok uzun)."
+            ),
+            format!(
+                "{count} rejection notes will not reach Claude (learning from notes is off, or they are too long)."
+            ),
+        ),
+        Lesson::NotLearned {
+            count,
+            needed: Some(needed),
+            ..
+        } => pick(
+            format!("Kaydedildi. Bundan öğrenmek için {needed} ret gerekiyor; şimdilik {count}."),
+            format!("Saved. Berber learns from this after {needed} rejections; {count} so far."),
+        ),
+        Lesson::NotLearned { needed: None, .. } => pick(
+            "Reddedildi olarak kaydedildi.".into(),
+            "Saved as rejected.".into(),
+        ),
+    }
+}
+
+pub fn message(message: &Message) -> String {
+    match message {
+        Message::At {
+            at_s,
+            total_s: Some(total),
+        } => format!("{} / {}", clock(*at_s), clock(*total)),
+        Message::At {
+            at_s,
+            total_s: None,
+        } => clock(*at_s),
+        Message::ChoosingFormat => pick("biçim seçiliyor", "choosing a format").into(),
+        Message::Downloading {
+            done,
+            total,
+            total_is_estimate,
+            left_s,
+            ..
+        } => {
+            let bytes = berber_core::paths::human_bytes;
+            let mut text = match (done, total) {
+                (Some(done), Some(total)) => {
+                    let about = if *total_is_estimate { "~" } else { "" };
+                    format!("{} / {about}{}", bytes(*done), bytes(*total))
+                }
+                (Some(done), None) => bytes(*done),
+                _ => pick("indiriliyor", "downloading").into(),
+            };
+            if let Some(left) = left_s {
+                text.push_str(&pick(
+                    format!(" · ~{} kaldı", seconds(*left)),
+                    format!(" · ~{} left", seconds(*left)),
+                ));
+            }
+            text
+        }
+        Message::FinishingDownload => pick("indirme bitiriliyor", "finishing the download").into(),
+        Message::FetchingChat { messages, at_s } => pick(
+            format!("{messages} mesaj · {}", clock(*at_s)),
+            format!("{messages} messages · {}", clock(*at_s)),
+        ),
+        Message::ChatFetched { messages } => {
+            pick(format!("{messages} mesaj"), format!("{messages} messages"))
+        }
+        Message::NoChat => pick("bu kaynağın chat'i yok", "no chat for this source").into(),
+        Message::Transcribed { words, .. } => {
+            pick(format!("{words} kelime"), format!("{words} words"))
+        }
+        Message::MeasuringLoudness => pick("ses seviyesi ölçülüyor", "measuring loudness").into(),
+        Message::SignalsMeasured {
+            chat_bursts,
+            loud_stretches,
+            ..
+        } => pick(
+            format!("{chat_bursts} chat patlaması, {loud_stretches} yüksek sesli an"),
+            format!("{chat_bursts} chat bursts, {loud_stretches} loud stretches"),
+        ),
+        Message::WindowsRead { done, total } => pick(
+            format!("{done} / {total} parça okundu"),
+            format!("{done} of {total} windows read"),
+        ),
+        Message::MomentsFound {
+            worth_cutting,
+            windows,
+            ..
+        } => pick(
+            format!("{windows} parçada {worth_cutting} aday an"),
+            format!("{worth_cutting} candidates in {windows} windows"),
+        ),
+        Message::CandidatesCut { done, total } => pick(
+            format!("{done} / {total} aday kesildi"),
+            format!("{done} of {total} candidates cut"),
+        ),
+        Message::FindingChatMessages => pick(
+            "shortların cevapladığı mesajlar bulunuyor",
+            "finding the chat messages shorts answer",
+        )
+        .into(),
+        Message::ShortsMade {
+            shorts, candidates, ..
+        } => pick(
+            format!("{candidates} adaydan {shorts} short"),
+            format!("{shorts} shorts from {candidates} candidates"),
+        ),
+        Message::FramingMoment { done, total } => pick(
+            format!("{done} / {total} an"),
+            format!("moment {done} of {total}"),
+        ),
+        Message::OnlyLayout { layout } => pick(
+            format!("tek yerleşim: {}", self::layout(*layout)),
+            format!("only layout: {}", self::layout(*layout)),
+        ),
+        Message::ShortsLookedAt { done, total } => pick(
+            format!("{done} / {total} short incelendi"),
+            format!("{done} of {total} shorts looked at"),
+        ),
+        Message::LayoutsChosen { done, total } => pick(
+            format!("{done} / {total} short için seçildi"),
+            format!("{done} of {total} shorts chosen"),
+        ),
+        Message::LayoutsCounted { counts, .. } => counts
+            .iter()
+            .map(|(layout, n)| format!("{n} {}", self::layout(*layout)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Message::RenderingShort { number, total } => pick(
+            format!("{number} / {total} short"),
+            format!("short {number} of {total}"),
+        ),
+    }
+}
+
+pub fn error(kind: ErrorKind) -> &'static str {
+    use ErrorKind as E;
+    match kind {
+        E::NoHome => pick(
+            "Dosyaları tutacak bir ev klasörü bulunamadı; BERBER_HOME ayarla.",
+            "No home folder to keep files in; set BERBER_HOME.",
+        ),
+        E::Io => pick(
+            "Bir dosya okunamadı ya da yazılamadı.",
+            "A file could not be read or written.",
+        ),
+        E::Database => pick(
+            "Veritabanı okunamadı ya da yazılamadı.",
+            "The database could not be read or written.",
+        ),
+        E::DatabaseTooNew => pick(
+            "Veritabanı Berber'in daha yeni bir sürümüyle yapılmış.",
+            "The database was made by a newer Berber.",
+        ),
+        E::ConfigInvalid => pick(
+            "Ayar dosyası okunamıyor.",
+            "The settings file cannot be read.",
+        ),
+        E::UnknownSetting => pick("Bilinmeyen bir ayar.", "Unknown setting."),
+        E::InvalidSetting => pick(
+            "Bu ayar bu değeri almıyor.",
+            "This setting does not take that value.",
+        ),
+        E::UnrecognizedSource => pick(
+            "Bu bir Twitch yayın linki ya da video dosyası değil.",
+            "This is not a Twitch VOD link or a video file.",
+        ),
+        E::UnsupportedSource => pick(
+            "Bu sitenin yayınları henüz desteklenmiyor; Twitch linki ya da video dosyası kullan.",
+            "Streams from this site are not supported yet; use a Twitch link or a video file.",
+        ),
+        E::FileMissing => pick(
+            "Gereken bir dosya yok.",
+            "A file that is needed is missing.",
+        ),
+        E::NotAFile => pick(
+            "Bu bir klasör, video dosyası değil.",
+            "This is a folder, not a video file.",
+        ),
+        E::PathNotUtf8 => pick("Dosya yolu okunamıyor.", "The file path cannot be read."),
+        E::StreamNotFound => pick("Yayın bulunamadı.", "The stream was not found."),
+        E::UnknownStage => pick("Bilinmeyen bir aşama.", "Unknown stage."),
+        E::StreamRunning => pick(
+            "Bu yayın işleniyor; bitmesini bekle ya da durdur.",
+            "This stream is being processed; wait for it or stop it.",
+        ),
+        E::PlatformUnsupported => pick(
+            "Bu sistem için araç indirilemiyor; kendin kur.",
+            "Berber cannot download this tool for your system; install it yourself.",
+        ),
+        E::FfmpegOnMacos => pick(
+            "ffmpeg kurulu değil; `brew install ffmpeg` ile kur.",
+            "ffmpeg is not installed; install it with `brew install ffmpeg`.",
+        ),
+        E::Network => pick("Siteye ulaşılamadı.", "The website could not be reached."),
+        E::DownloadFailed => pick("İndirme yarıda kesildi.", "The download broke off."),
+        E::BadDownload => pick(
+            "İndirilen dosya eksik ya da bozuk.",
+            "The download arrived incomplete or altered.",
+        ),
+        E::ToolMissing => pick(
+            "ffmpeg ya da yt-dlp kurulu değil.",
+            "ffmpeg or yt-dlp is not installed.",
+        ),
+        E::ToolFailed => pick(
+            "ffmpeg ya da yt-dlp hata verdi.",
+            "ffmpeg or yt-dlp stopped with an error.",
+        ),
+        E::ToolOutput => pick(
+            "Bir aracın çıktısı okunamadı.",
+            "A tool's output could not be read.",
+        ),
+        E::Cancelled => pick("Durduruldu.", "Stopped."),
+        E::VideoMissing => pick(
+            "Video dosyası taşınmış ya da silinmiş.",
+            "The video file was moved or deleted.",
+        ),
+        E::DiskFull => pick("Diskte yeterli yer yok.", "Not enough free disk space."),
+        E::ChatUnavailable => pick(
+            "Chat geçmişi alınamadı.",
+            "The chat replay could not be fetched.",
+        ),
+        E::CorruptFile => pick(
+            "Daha önce yazılan bir dosya bozuk.",
+            "A file written earlier is corrupt.",
+        ),
+        E::SpeechModelMissing => pick(
+            "Konuşma modeli indirilmemiş.",
+            "The speech model is not downloaded.",
+        ),
+        E::Speech => pick(
+            "Konuşma tanıma başarısız oldu.",
+            "Speech recognition failed.",
+        ),
+        E::AudioFormat => pick(
+            "Ses dosyası beklenen biçimde değil.",
+            "The audio file is not in the expected format.",
+        ),
+        E::FaceDetection => pick("Yüz bulma başarısız oldu.", "Face detection failed."),
+        E::EditTooNew => pick(
+            "Düzenleme dosyası daha yeni bir Berber ile yazılmış.",
+            "The edit file was written by a newer Berber.",
+        ),
+        E::InvalidEdit => pick("Düzenleme geçersiz.", "The edit is not valid."),
+        E::ShortNotFound => pick("Short bulunamadı.", "The short was not found."),
+        E::EmptyTitle => pick("Başlık boş olamaz.", "A title cannot be empty."),
+        E::NotRendered => pick(
+            "Short henüz render edilmedi.",
+            "The short is not rendered yet.",
+        ),
+        E::Render => pick("Render başarısız oldu.", "Rendering failed."),
+        E::NoEncoder => pick(
+            "Bu sistemde çalışan bir H.264 kodlayıcı yok.",
+            "No H.264 encoder works on this system.",
+        ),
+        E::NoApiKey => pick(
+            "Claude API anahtarı girilmemiş.",
+            "There is no Claude API key.",
+        ),
+        E::InvalidApiKey => pick(
+            "Claude API anahtarı geçersiz.",
+            "The Claude API key is not valid.",
+        ),
+        E::ApiPermission => pick(
+            "API anahtarının bu işe izni yok.",
+            "The API key is not allowed to do this.",
+        ),
+        E::OutOfCredit => pick(
+            "Anthropic hesabında kredi kalmadı.",
+            "The Anthropic account is out of credit.",
+        ),
+        E::RateLimited => pick(
+            "Çok fazla istek; biraz sonra tekrar dene.",
+            "Too many requests; try again shortly.",
+        ),
+        E::Overloaded => pick(
+            "Claude şu an çok yoğun; birkaç dakika sonra dene.",
+            "Claude is overloaded; try again in a few minutes.",
+        ),
+        E::LlmServer => pick(
+            "Claude sunucusu hata verdi.",
+            "Claude's server had an error.",
+        ),
+        E::Refused => pick(
+            "Claude cevap vermeyi reddetti.",
+            "Claude declined to answer.",
+        ),
+        E::AnswerCutOff => pick(
+            "Claude'un cevabı yarıda kesildi.",
+            "Claude's answer was cut off.",
+        ),
+        E::RequestTooLong => pick(
+            "İstek Claude için çok uzun.",
+            "The request is too long for Claude.",
+        ),
+        E::LlmNetwork => pick("Claude'a ulaşılamadı.", "Claude could not be reached."),
+        E::LlmTimeout => pick(
+            "Claude zamanında cevap vermedi.",
+            "Claude did not answer in time.",
+        ),
+        E::BadRequest => pick(
+            "Claude isteği kabul etmedi.",
+            "Claude did not accept the request.",
+        ),
+        E::ClaudeCodeMissing => pick("Claude Code kurulu değil.", "Claude Code is not installed."),
+        E::ClaudeCodeLoggedOut => pick(
+            "Claude Code'a giriş yapman gerekiyor.",
+            "Claude Code needs you to log in.",
+        ),
+        E::UsageLimit => pick(
+            "Claude kullanım sınırına ulaşıldı.",
+            "The Claude usage limit is reached.",
+        ),
+        E::ClaudeCodeTools => pick(
+            "Claude Code araçları çalışmadı.",
+            "Claude Code's tools did not work.",
+        ),
+        E::ClaudeCodeFailed => pick("Claude Code hata verdi.", "Claude Code failed."),
+        E::BadAnswer => pick(
+            "Claude'un cevabı beklenen biçimde değil.",
+            "Claude's answer had the wrong shape.",
+        ),
+        E::Keyring => pick(
+            "Sistem anahtarlığı kullanılamıyor.",
+            "The system keyring is not available.",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_has_words_in_both_languages() {
+        for key in K::ALL {
+            let (tr, en) = key.words();
+            assert!(!tr.is_empty() && !en.is_empty(), "{key:?}");
+        }
+    }
+
+    /// One test, because the language is process-wide and tests run in parallel.
+    #[test]
+    fn words_follow_the_language() {
+        for name in ErrorKind::NAMES {
+            let kind = ErrorKind::parse(name).unwrap();
+            set_language(Language::Turkish);
+            let tr = error(kind);
+            set_language(Language::English);
+            let en = error(kind);
+            assert!(!tr.is_empty() && !en.is_empty() && tr != en, "{name}");
+        }
+        set_language(Language::Turkish);
+        assert_eq!(day("2026-12-08T10:00:00Z"), "8 Ara");
+        set_language(Language::English);
+        assert_eq!(day("2026-03-21 09:00:00"), "21 Mar");
+        assert_eq!(day("garbage"), "garbage");
+    }
+}

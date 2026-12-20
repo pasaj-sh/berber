@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Berber
+GenericName=Shorts editor
+Comment=Turns stream VODs into vertical shorts
+Exec=berber-app
+Icon=sh.pasaj.berber
+StartupWMClass=sh.pasaj.berber
+Categories=AudioVideo;Video;
+Terminal=false

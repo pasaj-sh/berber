@@ -1,0 +1,197 @@
+use std::rc::Rc;
+
+use gpui::{Context, Entity, FocusHandle, Focusable, Subscription, Window, div, prelude::*, px};
+
+use crate::components::frame;
+use crate::components::sidebar::Sidebar;
+use crate::components::title_bar::{self, TitleBar};
+use crate::data::{Data, Hub};
+use crate::i18n;
+use crate::screens::review::{ReviewEvent, ReviewScreen};
+use crate::screens::streams::{StreamsEvent, StreamsScreen};
+use crate::screens::{self, Screen};
+use crate::theme::{self, c};
+
+/// The window: the sidebar and the screen picked in it.
+pub struct Berber {
+    data: Rc<Data>,
+    screen: Screen,
+    streams: Entity<StreamsScreen>,
+    review: Entity<ReviewScreen>,
+    title_bar: Entity<TitleBar>,
+    pending: usize,
+    focus: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Berber {
+    pub fn new(
+        data: Rc<Data>,
+        events: Option<async_channel::Receiver<berber_core::pipeline::Event>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let hub = cx.new(|cx| {
+            let mut hub = Hub::default();
+            if let Some(events) = events {
+                hub.listen(events, cx);
+            }
+            hub
+        });
+        let streams = cx.new(|cx| StreamsScreen::new(data.clone(), hub.clone(), window, cx));
+        let review = cx.new(|cx| ReviewScreen::new(data.clone(), hub.clone(), window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&streams, window, |this, _, event, window, cx| match event {
+                StreamsEvent::OpenReview(id) => this.review(*id, window, cx),
+                StreamsEvent::Changed => this.count_pending(cx),
+            }),
+            cx.subscribe_in(&review, window, |this, _, event, window, cx| match event {
+                ReviewEvent::Changed => {
+                    this.count_pending(cx);
+                    this.streams.update(cx, |streams, cx| streams.reload(cx));
+                }
+                ReviewEvent::OpenStreams => this.navigate(Screen::Streams, window, cx),
+            }),
+        ];
+        let mut berber = Self {
+            data,
+            screen: Screen::Streams,
+            streams,
+            review,
+            title_bar: cx.new(|cx| TitleBar::new(Screen::Streams, cx)),
+            pending: 0,
+            focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        };
+        berber.count_pending(cx);
+        berber
+    }
+
+    pub fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    /// Opens the review desk on stream `id`.
+    pub fn review(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.review
+            .update(cx, |review, cx| review.open(Some(id), cx));
+        self.navigate(Screen::Review, window, cx);
+    }
+
+    fn count_pending(&mut self, cx: &mut Context<Self>) {
+        let store = &self.data.store;
+        self.pending = store
+            .streams()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| store.short_counts(s.id).ok())
+            .map(|counts| counts.pending)
+            .sum();
+        cx.notify();
+    }
+
+    pub fn navigate(&mut self, screen: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::Review && screen != Screen::Review {
+            self.review.update(cx, |review, cx| review.pause(cx));
+        }
+        self.screen = screen;
+        self.title_bar
+            .update(cx, |bar, cx| bar.set_screen(screen, cx));
+        window.set_window_title(&format!(
+            "{} · {}",
+            i18n::t(i18n::K::AppTitle),
+            screen.label()
+        ));
+        match screen {
+            Screen::Review => {
+                self.review.update(cx, |review, cx| {
+                    let id = review.stream_id();
+                    review.open(id, cx);
+                });
+                let focus = self.review.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            Screen::Streams => self.streams.update(cx, |streams, cx| streams.reload(cx)),
+            _ => window.focus(&self.focus, cx),
+        }
+        cx.notify();
+    }
+}
+
+impl Render for Berber {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = &self.data.settings;
+        let footer = [
+            i18n::profile_line(settings.profile).into(),
+            i18n::llm_line(settings.llm).into(),
+        ];
+        let view = cx.entity().downgrade();
+        let sidebar = Sidebar::new(
+            self.screen,
+            self.pending,
+            footer,
+            move |screen, window, cx| {
+                view.update(cx, |this, cx| this.navigate(screen, window, cx))
+                    .ok();
+            },
+        )
+        .corner(frame::radii(window).bottom_left);
+        let title_row = frame::draws_title_bar(window) && !cfg!(target_os = "macos");
+        let sidebar = if title_row {
+            sidebar.in_title_row(frame::radii(window).top_left)
+        } else {
+            sidebar
+        };
+        let content = match self.screen {
+            Screen::Streams => self.streams.clone().into_any_element(),
+            Screen::Review => self.review.clone().into_any_element(),
+            other => screens::coming_soon(other).into_any_element(),
+        };
+        let radii = frame::radii(window);
+        let body = div()
+            .id("berber")
+            .track_focus(&self.focus)
+            .on_action(|_: &title_bar::FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &title_bar::FocusPrevious, window, cx| window.focus_prev(cx))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(c(theme::BG))
+            .rounded_tl(radii.top_left)
+            .rounded_tr(radii.top_right)
+            .rounded_bl(radii.bottom_left)
+            .rounded_br(radii.bottom_right)
+            .text_color(c(theme::TEXT))
+            .font_family(theme::UI_FONT)
+            .text_size(px(14.))
+            .child(if title_row {
+                div().flex_1().min_h_0().flex().child(sidebar).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(self.title_bar.clone())
+                        .child(div().flex_1().min_h_0().flex().child(content)),
+                )
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .when(frame::draws_title_bar(window), |body| {
+                        body.child(self.title_bar.clone())
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .child(sidebar)
+                            .child(content),
+                    )
+            });
+        frame::frame(body, window)
+    }
+}

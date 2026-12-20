@@ -1,0 +1,711 @@
+//! A vertical video player: a rendered short as it is, or the source video across the
+//! short's ranges, decoded at the size it is shown.
+
+mod decoder;
+
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use gpui::{
+    Bounds, Context, Image, ImageFormat, MouseButton, MouseDownEvent, ObjectFit, Pixels,
+    RenderImage, Task, Window, canvas, div, img, prelude::*, px, relative,
+};
+
+pub use decoder::locate;
+use decoder::{Decoder, Request, VideoInfo};
+
+use crate::components::button::{Button, Kind};
+use crate::format::seconds;
+use crate::i18n::{self, K};
+use crate::theme::{self, c};
+
+static PLAY: LazyLock<Arc<Image>> =
+    LazyLock::new(|| icon(r##"<path d="M16 10v44l36-22z" fill="#FFFFFF"/>"##));
+static PAUSE: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    icon(
+        r##"<rect x="14" y="10" width="12" height="44" rx="2" fill="#FFFFFF"/><rect x="38" y="10" width="12" height="44" rx="2" fill="#FFFFFF"/>"##,
+    )
+});
+
+static SOUND: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    icon(
+        r##"<path d="M8 24h10l14-12v40L18 40H8z" fill="#B8B8C0"/><path d="M40 22c4 3 6 6 6 10s-2 7-6 10M46 14c7 5 10 11 10 18s-3 13-10 18" stroke="#B8B8C0" stroke-width="4" fill="none" stroke-linecap="round"/>"##,
+    )
+});
+static MUTED: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    icon(
+        r##"<path d="M8 24h10l14-12v40L18 40H8z" fill="#FF8A8A"/><path d="M40 24l16 16M56 24L40 40" stroke="#FF8A8A" stroke-width="4" stroke-linecap="round"/>"##,
+    )
+});
+
+/// The level sound starts at: loud enough to follow, quiet enough not to startle.
+const START_VOLUME: f32 = 0.5;
+const VOLUME_STEPS: usize = 5;
+
+fn icon(body: &str) -> Arc<Image> {
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">{body}</svg>"#
+    );
+    Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
+}
+
+/// `BERBER_DEBUG_PLAYER=1` prints what the player draws each second.
+fn debugging() -> bool {
+    std::env::var_os("BERBER_DEBUG_PLAYER").is_some_and(|v| v != "0")
+}
+
+pub enum Media {
+    /// A finished short, played whole.
+    Rendered(PathBuf),
+    /// The stream's video, played across the short's ranges.
+    Source(PathBuf),
+}
+
+struct Segment {
+    /// Where the segment starts on the player's timeline.
+    offset: f64,
+    start: f64,
+    end: f64,
+}
+
+struct Open {
+    decoder: Decoder,
+    segment: usize,
+    size: (u32, u32),
+    first_frame: bool,
+}
+
+pub struct Player {
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+    path: Option<PathBuf>,
+    info: Option<VideoInfo>,
+    letterbox: bool,
+    segments: Vec<Segment>,
+    /// Where the short's parts meet, as shares of the timeline.
+    cuts: Vec<f64>,
+    total: f64,
+    open: Option<Open>,
+    /// Open at this timeline position on the next draw.
+    reopen_at: Option<f64>,
+    image: Option<Arc<RenderImage>>,
+    position: f64,
+    playing: bool,
+    error: Option<String>,
+    redraw: Option<Task<()>>,
+    stats: Option<Stats>,
+    bar: Rc<Cell<Option<Bounds<Pixels>>>>,
+    level: f32,
+    muted: bool,
+    /// The gain the sound is played at, shared with the decoder.
+    volume: Arc<AtomicU32>,
+}
+
+#[derive(Default)]
+struct Second {
+    draws: u32,
+    shown: u32,
+    skipped: u32,
+    drift_ms_sum: f64,
+    drift_ms_max: f64,
+}
+
+struct Stats {
+    second: Second,
+    started: Instant,
+    shown: u64,
+    skipped: u64,
+    worst_drift_ms: f64,
+}
+
+impl Player {
+    pub fn new(ffmpeg: PathBuf, ffprobe: PathBuf) -> Self {
+        let debug = debugging();
+        Self {
+            ffmpeg,
+            ffprobe,
+            path: None,
+            info: None,
+            letterbox: false,
+            segments: Vec::new(),
+            cuts: Vec::new(),
+            total: 0.0,
+            open: None,
+            reopen_at: None,
+            image: None,
+            position: 0.0,
+            playing: false,
+            error: None,
+            redraw: None,
+            stats: debug.then(|| Stats {
+                second: Second::default(),
+                started: Instant::now(),
+                shown: 0,
+                skipped: 0,
+                worst_drift_ms: 0.0,
+            }),
+            bar: Rc::default(),
+            level: START_VOLUME,
+            muted: false,
+            volume: Arc::new(AtomicU32::new(START_VOLUME.to_bits())),
+        }
+    }
+
+    /// Shows `media` paused on its first picture; `ranges` are the parts of the stream the
+    /// short is made of.
+    pub fn load(&mut self, media: Media, ranges: &[(f64, f64)], cx: &mut Context<Self>) {
+        self.unload(cx);
+        let (path, letterbox) = match media {
+            Media::Rendered(path) => (path, false),
+            Media::Source(path) => (path, true),
+        };
+        let info = match decoder::probe(&self.ffprobe, &path) {
+            Ok(info) => info,
+            Err(e) => {
+                eprintln!("could not open {}: {e:#}", path.display());
+                self.error = Some(i18n::t(K::PlayerFailed).into());
+                cx.notify();
+                return;
+            }
+        };
+        let lengths: Vec<f64> = ranges.iter().map(|(a, b)| (b - a).max(0.0)).collect();
+        let parts: f64 = lengths.iter().sum();
+        self.segments = if letterbox {
+            let mut offset = 0.0;
+            ranges
+                .iter()
+                .map(|&(start, end)| {
+                    let segment = Segment { offset, start, end };
+                    offset += end - start;
+                    segment
+                })
+                .collect()
+        } else {
+            vec![Segment {
+                offset: 0.0,
+                start: 0.0,
+                end: info.duration,
+            }]
+        };
+        self.total = self
+            .segments
+            .last()
+            .map_or(0.0, |s| s.offset + s.end - s.start);
+        self.cuts = if parts > 0.0 {
+            lengths
+                .iter()
+                .scan(0.0, |at, len| {
+                    *at += len;
+                    Some(*at / parts)
+                })
+                .take(lengths.len().saturating_sub(1))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if self.stats.is_some() {
+            eprintln!(
+                "playing {} ({}x{} @ {:.2} fps, {:.1} s, sound: {}, {})",
+                path.display(),
+                info.width,
+                info.height,
+                info.fps,
+                self.total,
+                if info.has_audio { "yes" } else { "no" },
+                if letterbox {
+                    "source ranges"
+                } else {
+                    "rendered"
+                },
+            );
+        }
+        self.path = Some(path);
+        self.info = Some(info);
+        self.letterbox = letterbox;
+        self.playing = false;
+        self.reopen_at = Some(0.0);
+        cx.notify();
+    }
+
+    pub fn unload(&mut self, cx: &mut Context<Self>) {
+        self.report_totals();
+        self.open = None;
+        self.path = None;
+        self.info = None;
+        self.segments.clear();
+        self.cuts.clear();
+        self.total = 0.0;
+        self.reopen_at = None;
+        self.image = None;
+        self.position = 0.0;
+        self.playing = false;
+        self.error = None;
+        self.redraw = None;
+        cx.notify();
+    }
+
+    pub fn toggle(&mut self, cx: &mut Context<Self>) {
+        if self.path.is_none() {
+            return;
+        }
+        if !self.playing && self.open.is_none() && self.reopen_at.is_none() {
+            // Played to the end: start over.
+            self.reopen_at = Some(0.0);
+        }
+        self.playing = !self.playing;
+        if let Some(open) = &mut self.open {
+            open.decoder.set_paused(!self.playing);
+        }
+        cx.notify();
+    }
+
+    pub fn pause(&mut self, cx: &mut Context<Self>) {
+        if self.playing {
+            self.toggle(cx);
+        }
+    }
+
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        self.apply_volume();
+        cx.notify();
+    }
+
+    fn set_level(&mut self, level: f32, cx: &mut Context<Self>) {
+        self.level = level.clamp(0.0, 1.0);
+        self.muted = self.level == 0.0;
+        self.apply_volume();
+        cx.notify();
+    }
+
+    fn apply_volume(&self) {
+        let gain = if self.muted { 0.0 } else { self.level };
+        self.volume.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn seek_by(&mut self, delta: f64, cx: &mut Context<Self>) {
+        self.seek_to(self.now() + delta, cx);
+    }
+
+    pub fn seek_to(&mut self, at: f64, cx: &mut Context<Self>) {
+        if self.path.is_none() {
+            return;
+        }
+        let at = at.clamp(0.0, (self.total - 0.1).max(0.0));
+        self.open = None;
+        self.position = at;
+        self.reopen_at = Some(at);
+        cx.notify();
+    }
+
+    fn now(&self) -> f64 {
+        match &self.open {
+            Some(open) if !open.first_frame => {
+                let segment = &self.segments[open.segment];
+                let at = open.decoder.clock.now().clamp(segment.start, segment.end);
+                segment.offset + at - segment.start
+            }
+            _ => self.position,
+        }
+    }
+
+    fn segment_at(&self, at: f64) -> usize {
+        self.segments
+            .iter()
+            .rposition(|s| s.offset <= at)
+            .unwrap_or(0)
+    }
+
+    fn open_at(&mut self, at: f64, size: (u32, u32)) {
+        let (Some(path), Some(info)) = (&self.path, &self.info) else {
+            return;
+        };
+        let index = self.segment_at(at);
+        let segment = &self.segments[index];
+        let start = segment.start + (at - segment.offset);
+        let request = Request {
+            path,
+            info,
+            start,
+            end: segment.end,
+            size,
+            letterbox: self.letterbox,
+            paused: !self.playing,
+            volume: self.volume.clone(),
+        };
+        match Decoder::open(&self.ffmpeg, request) {
+            Ok(decoder) => {
+                self.open = Some(Open {
+                    decoder,
+                    segment: index,
+                    size,
+                    first_frame: true,
+                });
+                self.position = at;
+            }
+            Err(e) => {
+                eprintln!("could not play {}: {e:#}", path.display());
+                self.error = Some(i18n::t(K::PlayerFailed).into());
+                self.playing = false;
+            }
+        }
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &mut self.open else { return };
+        let segment = &self.segments[open.segment];
+        let (frame, skipped) = open.decoder.take_due_frame();
+        let mut shown = false;
+        if let Some(frame) = frame {
+            shown = true;
+            open.first_frame = false;
+            if let Some(stats) = &mut self.stats {
+                let drift_ms = (frame.pts - open.decoder.clock.now()) * 1000.0;
+                stats.second.shown += 1;
+                stats.second.drift_ms_sum += drift_ms;
+                stats.second.drift_ms_max = stats.second.drift_ms_max.max(drift_ms.abs());
+            }
+            self.position = segment.offset + (frame.pts - segment.start);
+            // Free the previous picture's texture; GPUI drops it once no frame uses it.
+            if let Some(old) = self.image.replace(frame.image) {
+                cx.drop_image(old, Some(window));
+            }
+        }
+        if let Some(stats) = &mut self.stats {
+            stats.second.draws += 1;
+            stats.second.skipped += skipped;
+            if stats.started.elapsed().as_secs_f64() >= 1.0 {
+                let s = std::mem::take(&mut stats.second);
+                if self.playing {
+                    let avg = if s.shown > 0 {
+                        s.drift_ms_sum / s.shown as f64
+                    } else {
+                        0.0
+                    };
+                    eprintln!(
+                        "t={:5.1}s  drawn {:3}/s  shown {:2}/s  skipped {}  drift avg {:+.0} ms max {:.0} ms  sound underruns {}",
+                        self.position,
+                        s.draws,
+                        s.shown,
+                        s.skipped,
+                        avg,
+                        s.drift_ms_max,
+                        open.decoder
+                            .counters
+                            .audio_underruns
+                            .load(Ordering::Relaxed),
+                    );
+                    stats.shown += s.shown as u64;
+                    stats.skipped += s.skipped as u64;
+                    stats.worst_drift_ms = stats.worst_drift_ms.max(s.drift_ms_max);
+                }
+                stats.started = Instant::now();
+            }
+        }
+        if self.playing && !shown && open.decoder.finished() {
+            let next = open.segment + 1;
+            let size = open.size;
+            self.open = None;
+            if next < self.segments.len() {
+                self.open_at(self.segments[next].offset, size);
+            } else {
+                self.playing = false;
+                self.position = self.total;
+                self.report_totals();
+            }
+        }
+    }
+
+    fn report_totals(&mut self) {
+        if let Some(stats) = &mut self.stats
+            && stats.shown > 0
+        {
+            eprintln!(
+                "done: shown {} pictures, skipped {}, worst drift {:.0} ms",
+                stats.shown, stats.skipped, stats.worst_drift_ms
+            );
+            stats.shown = 0;
+            stats.skipped = 0;
+            stats.worst_drift_ms = 0.0;
+        }
+    }
+
+    /// The picture's box for a window this big: as tall as fits, 9:16.
+    fn box_size(window: &Window) -> (Pixels, Pixels) {
+        let height = (window.viewport_size().height - px(320.)).clamp(px(320.), px(960.));
+        let height = height.round();
+        ((height * 9. / 16.).round(), height)
+    }
+
+    fn device_size(window: &Window, width: Pixels, height: Pixels) -> (u32, u32) {
+        let scale = window.scale_factor();
+        let even = |v: Pixels| ((f32::from(v) * scale / 2.).round() as u32 * 2).max(2);
+        (even(width), even(height))
+    }
+
+    fn on_bar_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(bounds) = self.bar.get() else { return };
+        let share = ((event.position.x - bounds.left()) / bounds.size.width).clamp(0., 1.);
+        self.seek_to(share as f64 * self.total, cx);
+    }
+
+    fn controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon = if self.playing {
+            PAUSE.clone()
+        } else {
+            PLAY.clone()
+        };
+        div()
+            .w_full()
+            .max_w(px(560.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .id("play")
+                    .size(px(44.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(c(theme::PURPLE))
+                    .hover(|s| s.bg(c(0xA066FF)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(img(icon).size(px(16.)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
+            )
+            .child(
+                div()
+                    .font_features(theme::tabular())
+                    .text_color(c(theme::TEXT_DIM))
+                    .text_size(px(13.))
+                    .child(format!("{} / {}", seconds(self.now()), seconds(self.total))),
+            )
+            .child(div().flex_1())
+            .child(self.volume_control(cx))
+            .child(
+                Button::new("back", i18n::t(K::Back5), Kind::Outline)
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| this.seek_by(-5.0, cx))),
+            )
+            .child(
+                Button::new("forward", i18n::t(K::Forward5), Kind::Outline)
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| this.seek_by(5.0, cx))),
+            )
+    }
+
+    fn volume_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon = if self.muted {
+            MUTED.clone()
+        } else {
+            SOUND.clone()
+        };
+        let lit = if self.muted {
+            0
+        } else {
+            (self.level * VOLUME_STEPS as f32).round() as usize
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .id("mute")
+                    .size(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(theme::NAV_ACTIVE)))
+                    .child(img(icon).size(px(18.)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(px(2.))
+                    .children((1..=VOLUME_STEPS).map(|step| {
+                        let level = step as f32 / VOLUME_STEPS as f32;
+                        div()
+                            .id(("volume", step as u64))
+                            .w(px(6.))
+                            .h(px(6. + 3. * step as f32))
+                            .rounded(px(1.))
+                            .cursor_pointer()
+                            .bg(c(if step <= lit {
+                                theme::PURPLE_SOFT
+                            } else {
+                                0x3A3A44
+                            }))
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_level(level, cx)))
+                    })),
+            )
+    }
+
+    fn bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let played = if self.total > 0.0 {
+            (self.now() / self.total).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let bounds = self.bar.clone();
+        let mut edges = vec![0.0];
+        edges.extend(self.cuts.iter().copied());
+        edges.push(1.0);
+        let parts = edges.windows(2).map(|w| (w[0] as f32, w[1] as f32));
+        div()
+            .id("seek")
+            .relative()
+            .w_full()
+            .h(px(48.))
+            .rounded(px(8.))
+            .bg(c(theme::TRACK))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_bar_down))
+            .child(
+                canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .children(parts.enumerate().map(move |(i, (from, to))| {
+                let fill = ((played - from) / (to - from).max(1e-6)).clamp(0., 1.);
+                div()
+                    .absolute()
+                    .top(px(14.))
+                    .bottom(px(14.))
+                    .left(relative(from))
+                    .w(relative(to - from))
+                    .px(px(if i == 0 { 0. } else { 2. }))
+                    .child(
+                        div()
+                            .size_full()
+                            .rounded(px(3.))
+                            .bg(c(0x3A3A44))
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(fill)).bg(c(theme::PURPLE))),
+                    )
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(relative(played))
+                    .w(px(2.))
+                    .bg(c(theme::GREEN)),
+            )
+    }
+}
+
+impl Render for Player {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (width, height) = Self::box_size(window);
+        let size = Self::device_size(window, width, height);
+        if self.open.as_ref().is_some_and(|o| o.size != size) {
+            self.reopen_at = Some(self.now());
+            self.open = None;
+        }
+        if let Some(at) = self.reopen_at.take() {
+            self.open_at(at, size);
+        }
+        self.tick(window, cx);
+        self.redraw = match &mut self.open {
+            Some(open) if self.playing || open.first_frame => {
+                // Redraw when the next frame is due instead of on every vsync.
+                let wait = if self.playing {
+                    open.decoder.next_due_in()
+                } else {
+                    Duration::from_millis(10)
+                };
+                Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                }))
+            }
+            _ => None,
+        };
+
+        let paused = !self.playing && self.path.is_some() && self.error.is_none();
+        let picture = div()
+            .id("picture")
+            .relative()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
+            .w(width)
+            .h(height)
+            .flex_none()
+            .rounded(px(14.))
+            .overflow_hidden()
+            .bg(c(theme::PLAYER_BG))
+            .border_1()
+            .border_color(c(theme::LINE_INPUT))
+            .children(
+                self.image
+                    .clone()
+                    .map(|image| img(image).size_full().object_fit(ObjectFit::Fill)),
+            )
+            .children(paused.then(|| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .size(px(72.))
+                            .rounded_full()
+                            .bg(theme::ca(0x9146FFE6))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(img(PLAY.clone()).size(px(26.))),
+                    )
+            }))
+            .children(self.letterbox.then(|| {
+                div()
+                    .absolute()
+                    .bottom(px(10.))
+                    .left(px(10.))
+                    .right(px(10.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .bg(theme::ca(0x0E0E10DD))
+                    .text_size(px(11.5))
+                    .text_color(c(theme::TEXT_DIM))
+                    .child(i18n::t(K::PreviewSource))
+            }))
+            .children(self.error.clone().map(|error| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(c(theme::RED_SOFT))
+                    .text_size(px(13.))
+                    .child(error)
+            }));
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(14.))
+            .child(picture)
+            .child(self.controls(cx))
+            .child(div().w_full().max_w(px(560.)).child(self.bar(cx)))
+    }
+}
