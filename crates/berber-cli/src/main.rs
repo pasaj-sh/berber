@@ -1,9 +1,15 @@
+use std::collections::HashMap;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
-use berber_core::store::Stream;
+use anyhow::{Context, Result, bail};
+use berber_core::pipeline::Event;
+use berber_core::store::{JobStatus, Stream, StreamStatus};
 use berber_core::tools::UpdateOutcome;
-use berber_core::{Paths, Settings, Source, Store, Tools};
+use berber_core::{Error, Paths, Pipeline, Settings, Source, Store, Tools, Worker};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -26,6 +32,13 @@ enum Command {
     },
     /// List added streams
     List,
+    /// Process streams: the given ones, or every stream that is not done yet
+    Run {
+        #[arg(value_name = "ID")]
+        ids: Vec<i64>,
+    },
+    /// Show a stream and how far each of its stages got
+    Status { id: i64 },
     /// Remove a stream and everything made from it
     Remove { id: i64 },
     /// Show or change settings
@@ -73,6 +86,8 @@ fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Add { source } => add(&paths, &source),
         Command::List => list(&paths),
+        Command::Run { ids } => run_streams(&paths, ids),
+        Command::Status { id } => status(&paths, id),
         Command::Remove { id } => {
             open_store(&paths)?.remove_stream(id)?;
             let dir = paths.stream_dir_path(id);
@@ -150,6 +165,180 @@ fn title(stream: &Stream) -> String {
         Some(title) => title.clone(),
         None => stream.source.to_string(),
     }
+}
+
+fn run_streams(paths: &Paths, ids: Vec<i64>) -> Result<()> {
+    let store = open_store(paths)?;
+    let streams: Vec<Stream> = if ids.is_empty() {
+        store
+            .streams()?
+            .into_iter()
+            .filter(|stream| stream.status != StreamStatus::Done)
+            .collect()
+    } else {
+        let mut streams: Vec<Stream> = Vec::new();
+        for id in ids {
+            if !streams.iter().any(|stream| stream.id == id) {
+                streams.push(store.stream(id)?.ok_or(Error::StreamNotFound(id))?);
+            }
+        }
+        streams
+    };
+    if streams.is_empty() {
+        println!("nothing to run; every stream is done");
+        return Ok(());
+    }
+
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let flag = interrupted.clone();
+    ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))
+        .context("could not handle Ctrl-C")?;
+
+    let (worker, events) = Worker::spawn(paths.clone(), Pipeline::standard())?;
+    for stream in &streams {
+        worker.enqueue(stream.id);
+    }
+    let mut worker = Some(worker);
+    let mut printer = EventPrinter::default();
+    while printer.ended.len() < streams.len() {
+        if interrupted.load(Ordering::Relaxed)
+            && let Some(worker) = worker.take()
+        {
+            println!("cancelling...");
+            worker.shutdown();
+        }
+        match events.recv_timeout(Duration::from_millis(100)) {
+            Ok(event) => printer.print(&event),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(worker);
+
+    println!();
+    let mut failed = 0;
+    for stream in &streams {
+        let stream = store.stream(stream.id)?.unwrap_or_else(|| stream.clone());
+        let (label, detail) = match printer.ended.get(&stream.id) {
+            Some(Ended::Done) => ("done", title(&stream)),
+            Some(Ended::Failed(error)) => {
+                failed += 1;
+                ("failed", error.clone())
+            }
+            Some(Ended::Cancelled) => ("cancelled", title(&stream)),
+            None => ("not run", title(&stream)),
+        };
+        println!("#{:<4} {label:<9}  {detail}", stream.id);
+    }
+    if interrupted.load(Ordering::Relaxed) {
+        bail!("interrupted");
+    }
+    if failed > 0 {
+        bail!("{failed} of {} streams failed", streams.len());
+    }
+    Ok(())
+}
+
+enum Ended {
+    Done,
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct EventPrinter {
+    ended: HashMap<i64, Ended>,
+    step: HashMap<(i64, &'static str), (u32, Option<String>)>,
+}
+
+impl EventPrinter {
+    fn print(&mut self, event: &Event) {
+        match event {
+            Event::StageStarted { stream_id, stage } => println!("#{stream_id} {stage}..."),
+            Event::Progress {
+                stream_id,
+                stage,
+                fraction,
+                message,
+            } => {
+                let percent = (fraction * 100.0).floor() as u32;
+                let step = (percent / 10, message.clone());
+                if self.step.get(&(*stream_id, *stage)) == Some(&step) {
+                    return;
+                }
+                self.step.insert((*stream_id, *stage), step);
+                match message {
+                    Some(message) => println!("#{stream_id} {stage} {percent:>3}%  {message}"),
+                    None => println!("#{stream_id} {stage} {percent:>3}%"),
+                }
+            }
+            Event::StageFinished { stream_id, stage } => println!("#{stream_id} {stage} done"),
+            Event::StreamFinished { stream_id } => {
+                self.ended.insert(*stream_id, Ended::Done);
+            }
+            Event::StreamFailed {
+                stream_id,
+                stage,
+                error,
+            } => {
+                match stage {
+                    Some(stage) => println!("#{stream_id} {stage} failed: {error}"),
+                    None => println!("#{stream_id} failed: {error}"),
+                }
+                self.ended.insert(*stream_id, Ended::Failed(error.clone()));
+            }
+            Event::StreamCancelled { stream_id, stage } => {
+                match stage {
+                    Some(stage) => println!("#{stream_id} {stage} cancelled"),
+                    None => println!("#{stream_id} cancelled"),
+                }
+                self.ended.insert(*stream_id, Ended::Cancelled);
+            }
+        }
+    }
+}
+
+fn status(paths: &Paths, id: i64) -> Result<()> {
+    let store = open_store(paths)?;
+    let stream = store.stream(id)?.ok_or(Error::StreamNotFound(id))?;
+    println!("#{} {}", stream.id, title(&stream));
+    println!("  kind      {}  {}", stream.source.kind(), stream.source);
+    if let Some(channel) = &stream.channel {
+        println!("  channel   {channel}");
+    }
+    let duration = stream.duration_s.map_or_else(|| "-".to_string(), hms);
+    println!("  duration  {duration}");
+    println!("  status    {}", stream.status);
+    if let Some(error) = &stream.error {
+        println!("  error     {error}");
+    }
+
+    let jobs = store.jobs(id)?;
+    let stages = Pipeline::standard().stage_names();
+    let width = stages.iter().map(|s| s.len()).max().unwrap_or(0).max(5);
+    println!();
+    println!(
+        "{:<width$}  {:<9}  {:>8}  ERROR",
+        "STAGE", "STATUS", "PROGRESS"
+    );
+    for stage in stages {
+        let job = jobs.iter().find(|job| job.stage == stage);
+        let status = job.map_or(JobStatus::Pending, |job| job.status);
+        let percent = job.map_or(0.0, |job| job.progress * 100.0).floor();
+        let error = job.and_then(|job| job.error.as_deref()).unwrap_or("");
+        let line = format!(
+            "{stage:<width$}  {:<9}  {:>7}%  {error}",
+            status.as_str(),
+            percent
+        );
+        println!("{}", line.trim_end());
+    }
+    Ok(())
+}
+
+fn hms(seconds: f64) -> String {
+    let total = seconds.round() as u64;
+    format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
 }
 
 fn config(paths: &Paths, action: Option<ConfigAction>) -> Result<()> {

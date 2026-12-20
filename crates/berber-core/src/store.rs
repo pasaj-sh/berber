@@ -171,6 +171,13 @@ impl TryFrom<&Row<'_>> for Short {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StreamInfo {
+    pub title: Option<String>,
+    pub channel: Option<String>,
+    pub duration_s: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AddedStream {
     pub stream: Stream,
@@ -257,6 +264,95 @@ impl Store {
             0 => Err(Error::StreamNotFound(id)),
             _ => Ok(()),
         }
+    }
+
+    pub fn set_stream_status(
+        &self,
+        id: i64,
+        status: StreamStatus,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.update_stream(
+            id,
+            "UPDATE streams SET status = ?2, error = ?3 WHERE id = ?1",
+            params![id, status, error],
+        )
+    }
+
+    pub fn set_stream_info(&self, id: i64, info: &StreamInfo) -> Result<()> {
+        self.update_stream(
+            id,
+            "UPDATE streams SET title = ?2, channel = ?3, duration_s = ?4 WHERE id = ?1",
+            params![id, info.title, info.channel, info.duration_s],
+        )
+    }
+
+    fn update_stream(&self, id: i64, sql: &str, params: impl rusqlite::Params) -> Result<()> {
+        match self.conn.execute(sql, params)? {
+            0 => Err(Error::StreamNotFound(id)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Adds a pending job for each stage the stream does not have yet; existing jobs keep their state.
+    pub fn ensure_jobs(&self, stream_id: i64, stages: &[&str]) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("INSERT OR IGNORE INTO jobs (stream_id, stage) VALUES (?1, ?2)")?;
+        for stage in stages {
+            stmt.execute(params![stream_id, stage])?;
+        }
+        Ok(())
+    }
+
+    pub fn jobs(&self, stream_id: i64) -> Result<Vec<Job>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM jobs WHERE stream_id = ?1 ORDER BY id")?;
+        let jobs = stmt
+            .query_map([stream_id], |row| Job::try_from(row))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(jobs)
+    }
+
+    /// Starting a job resets its progress, finishing one sets it to 1.
+    pub fn set_job_status(
+        &self,
+        stream_id: i64,
+        stage: &str,
+        status: JobStatus,
+        error: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET status = ?3, error = ?4,
+                progress = CASE ?3 WHEN 'running' THEN 0 WHEN 'done' THEN 1 ELSE progress END,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE stream_id = ?1 AND stage = ?2",
+            params![stream_id, stage, status, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_job_progress(&self, stream_id: i64, stage: &str, progress: f64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET progress = ?3, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE stream_id = ?1 AND stage = ?2",
+            params![stream_id, stage, progress],
+        )?;
+        Ok(())
+    }
+
+    /// For startup: work left `running` by a crash goes back to the queue. Returns how many jobs were reset.
+    pub fn reset_running(&self) -> Result<usize> {
+        let jobs = self.conn.execute(
+            "UPDATE jobs SET status = 'pending' WHERE status = 'running'",
+            [],
+        )?;
+        self.conn.execute(
+            "UPDATE streams SET status = 'queued' WHERE status = 'running'",
+            [],
+        )?;
+        Ok(jobs)
     }
 }
 
@@ -429,6 +525,114 @@ mod tests {
         assert_eq!(short.status, ShortStatus::Pending);
         assert_eq!(short.score, Some(8.5));
         assert!(!short.shared);
+    }
+
+    fn job(store: &Store, stream_id: i64, stage: &str) -> Job {
+        store
+            .jobs(stream_id)
+            .unwrap()
+            .into_iter()
+            .find(|job| job.stage == stage)
+            .unwrap()
+    }
+
+    #[test]
+    fn jobs_lifecycle() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.add_stream(&twitch("1")).unwrap().stream.id;
+        let other = store.add_stream(&twitch("2")).unwrap().stream.id;
+
+        store.ensure_jobs(id, &["metadata", "download"]).unwrap();
+        store
+            .set_job_status(id, "metadata", JobStatus::Done, None)
+            .unwrap();
+        store
+            .ensure_jobs(id, &["metadata", "download", "transcribe"])
+            .unwrap();
+        let jobs = store.jobs(id).unwrap();
+        let summary: Vec<(&str, JobStatus, f64)> = jobs
+            .iter()
+            .map(|job| (job.stage.as_str(), job.status, job.progress))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("metadata", JobStatus::Done, 1.0),
+                ("download", JobStatus::Pending, 0.0),
+                ("transcribe", JobStatus::Pending, 0.0),
+            ]
+        );
+        assert!(store.jobs(other).unwrap().is_empty());
+
+        store.set_job_progress(id, "download", 0.4).unwrap();
+        store
+            .set_job_status(id, "download", JobStatus::Failed, Some("disk full"))
+            .unwrap();
+        let failed = job(&store, id, "download");
+        assert_eq!(failed.status, JobStatus::Failed);
+        assert_eq!(failed.progress, 0.4);
+        assert_eq!(failed.error.as_deref(), Some("disk full"));
+
+        store
+            .set_job_status(id, "download", JobStatus::Running, None)
+            .unwrap();
+        let running = job(&store, id, "download");
+        assert_eq!((running.progress, running.error), (0.0, None));
+    }
+
+    #[test]
+    fn reset_running_requeues_interrupted_work() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.add_stream(&twitch("1")).unwrap().stream.id;
+        store.ensure_jobs(id, &["metadata", "download"]).unwrap();
+        store
+            .set_job_status(id, "metadata", JobStatus::Done, None)
+            .unwrap();
+        store
+            .set_job_status(id, "download", JobStatus::Running, None)
+            .unwrap();
+        store
+            .set_stream_status(id, StreamStatus::Running, None)
+            .unwrap();
+
+        assert_eq!(store.reset_running().unwrap(), 1);
+        assert_eq!(job(&store, id, "metadata").status, JobStatus::Done);
+        assert_eq!(job(&store, id, "download").status, JobStatus::Pending);
+        assert_eq!(
+            store.stream(id).unwrap().unwrap().status,
+            StreamStatus::Queued
+        );
+        assert_eq!(store.reset_running().unwrap(), 0);
+    }
+
+    #[test]
+    fn stream_status_and_info() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.add_stream(&twitch("1")).unwrap().stream.id;
+        store
+            .set_stream_status(id, StreamStatus::Failed, Some("boom"))
+            .unwrap();
+        let info = StreamInfo {
+            title: Some("Rust all day".into()),
+            channel: Some("somestreamer".into()),
+            duration_s: Some(3600.5),
+        };
+        store.set_stream_info(id, &info).unwrap();
+        let stream = store.stream(id).unwrap().unwrap();
+        assert_eq!(stream.status, StreamStatus::Failed);
+        assert_eq!(stream.error.as_deref(), Some("boom"));
+        assert_eq!(stream.title, info.title);
+        assert_eq!(stream.channel, info.channel);
+        assert_eq!(stream.duration_s, info.duration_s);
+
+        assert!(matches!(
+            store.set_stream_status(99, StreamStatus::Done, None),
+            Err(Error::StreamNotFound(99))
+        ));
+        assert!(matches!(
+            store.set_stream_info(99, &info),
+            Err(Error::StreamNotFound(99))
+        ));
     }
 
     #[test]

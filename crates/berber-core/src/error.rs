@@ -82,6 +82,14 @@ pub enum Error {
     },
     #[error("{archive}: {message}")]
     Archive { archive: String, message: String },
+    #[error("{0} is not installed; run `berber tools install`")]
+    ToolMissing(crate::Tool),
+    #[error("{tool} failed: {message}")]
+    ToolFailed { tool: crate::Tool, message: String },
+    #[error("could not read {tool} output: {message}")]
+    ToolOutput { tool: crate::Tool, message: String },
+    #[error("cancelled")]
+    Cancelled,
     #[error("invalid tools manifest {path}: {source}")]
     ManifestParse {
         path: PathBuf,

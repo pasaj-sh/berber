@@ -5,6 +5,7 @@ mod text_enum;
 
 mod error;
 pub mod paths;
+pub mod pipeline;
 pub mod settings;
 pub mod source;
 pub mod store;
@@ -12,6 +13,7 @@ pub mod tools;
 
 pub use error::{Error, Result};
 pub use paths::Paths;
+pub use pipeline::{Pipeline, Worker};
 pub use settings::Settings;
 pub use source::{Source, SourceKind};
 pub use store::Store;

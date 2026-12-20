@@ -1,0 +1,785 @@
+//! The stages that turn an added stream into shorts, run one after another in the background.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::store::{JobStatus, Stream, StreamInfo, StreamStatus};
+use crate::{Error, Paths, Result, Settings, Store, Tool, Tools};
+
+mod metadata;
+mod worker;
+
+pub use metadata::Metadata;
+pub use worker::Worker;
+
+pub trait Stage: Send + Sync {
+    /// Stable id, stored in `jobs.stage`.
+    fn name(&self) -> &'static str;
+    fn run(&self, ctx: &mut StageContext) -> Result<()>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    StageStarted {
+        stream_id: i64,
+        stage: &'static str,
+    },
+    Progress {
+        stream_id: i64,
+        stage: &'static str,
+        fraction: f64,
+        message: Option<String>,
+    },
+    StageFinished {
+        stream_id: i64,
+        stage: &'static str,
+    },
+    StreamFinished {
+        stream_id: i64,
+    },
+    /// `stage` is `None` when the stream could not be started at all.
+    StreamFailed {
+        stream_id: i64,
+        stage: Option<&'static str>,
+        error: String,
+    },
+    /// `stage` is `None` when the stream was taken off the queue before it started.
+    StreamCancelled {
+        stream_id: i64,
+        stage: Option<&'static str>,
+    },
+}
+
+impl Event {
+    pub fn stream_id(&self) -> i64 {
+        match *self {
+            Self::StageStarted { stream_id, .. }
+            | Self::Progress { stream_id, .. }
+            | Self::StageFinished { stream_id, .. }
+            | Self::StreamFinished { stream_id }
+            | Self::StreamFailed { stream_id, .. }
+            | Self::StreamCancelled { stream_id, .. } => stream_id,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::StreamFinished { .. } | Self::StreamFailed { .. } | Self::StreamCancelled { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Done,
+    Failed { stage: &'static str, error: String },
+    Cancelled { stage: &'static str },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// What a stage may use besides the stream itself.
+#[derive(Clone, Copy)]
+pub struct Env<'a> {
+    pub store: &'a Store,
+    pub paths: &'a Paths,
+    pub tools: &'a Tools,
+    pub settings: &'a Settings,
+}
+
+pub struct Pipeline {
+    stages: Vec<Box<dyn Stage>>,
+}
+
+impl Pipeline {
+    pub fn standard() -> Self {
+        Self::new(vec![Box::new(Metadata)])
+    }
+
+    pub fn new(stages: Vec<Box<dyn Stage>>) -> Self {
+        Self { stages }
+    }
+
+    pub fn stage_names(&self) -> Vec<&'static str> {
+        self.stages.iter().map(|stage| stage.name()).collect()
+    }
+
+    /// Runs the stream's unfinished stages in order. Stage errors become an [`Outcome`];
+    /// `Err` means the stream could not be run at all.
+    pub fn run_stream(
+        &self,
+        env: Env<'_>,
+        stream_id: i64,
+        cancel: &Cancel,
+        on_event: &mut dyn FnMut(Event),
+    ) -> Result<Outcome> {
+        let store = env.store;
+        if store.stream(stream_id)?.is_none() {
+            return Err(Error::StreamNotFound(stream_id));
+        }
+        store.ensure_jobs(stream_id, &self.stage_names())?;
+        let jobs = store.jobs(stream_id)?;
+        let stream_dir = env.paths.stream_dir(stream_id)?;
+        store.set_stream_status(stream_id, StreamStatus::Running, None)?;
+
+        for stage in &self.stages {
+            let name = stage.name();
+            if jobs
+                .iter()
+                .any(|job| job.stage == name && job.status == JobStatus::Done)
+            {
+                continue;
+            }
+            if cancel.is_cancelled() {
+                return cancelled(store, stream_id, name, on_event);
+            }
+
+            store.set_job_status(stream_id, name, JobStatus::Running, None)?;
+            on_event(Event::StageStarted {
+                stream_id,
+                stage: name,
+            });
+            let stream = store
+                .stream(stream_id)?
+                .ok_or(Error::StreamNotFound(stream_id))?;
+            let mut ctx = StageContext {
+                stream,
+                stream_dir: stream_dir.clone(),
+                env,
+                cancel,
+                stage: name,
+                throttle: Throttle::default(),
+                on_event: &mut *on_event,
+            };
+            match stage.run(&mut ctx) {
+                Ok(()) => {
+                    store.set_job_status(stream_id, name, JobStatus::Done, None)?;
+                    on_event(Event::StageFinished {
+                        stream_id,
+                        stage: name,
+                    });
+                }
+                Err(_) if cancel.is_cancelled() => {
+                    return cancelled(store, stream_id, name, on_event);
+                }
+                Err(Error::Cancelled) => return cancelled(store, stream_id, name, on_event),
+                Err(err) => {
+                    let error = err.to_string();
+                    store.set_job_status(stream_id, name, JobStatus::Failed, Some(&error))?;
+                    store.set_stream_status(stream_id, StreamStatus::Failed, Some(&error))?;
+                    on_event(Event::StreamFailed {
+                        stream_id,
+                        stage: Some(name),
+                        error: error.clone(),
+                    });
+                    return Ok(Outcome::Failed { stage: name, error });
+                }
+            }
+        }
+
+        store.set_stream_status(stream_id, StreamStatus::Done, None)?;
+        on_event(Event::StreamFinished { stream_id });
+        Ok(Outcome::Done)
+    }
+}
+
+/// A cancelled stream goes back to `queued`, so the next run picks it up at the cancelled stage.
+fn cancelled(
+    store: &Store,
+    stream_id: i64,
+    stage: &'static str,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<Outcome> {
+    store.set_job_status(stream_id, stage, JobStatus::Cancelled, None)?;
+    store.set_stream_status(stream_id, StreamStatus::Queued, None)?;
+    on_event(Event::StreamCancelled {
+        stream_id,
+        stage: Some(stage),
+    });
+    Ok(Outcome::Cancelled { stage })
+}
+
+pub struct StageContext<'a> {
+    stream: Stream,
+    stream_dir: PathBuf,
+    env: Env<'a>,
+    cancel: &'a Cancel,
+    stage: &'static str,
+    throttle: Throttle,
+    on_event: &'a mut dyn FnMut(Event),
+}
+
+impl StageContext<'_> {
+    pub fn stream(&self) -> &Stream {
+        &self.stream
+    }
+
+    pub fn stream_dir(&self) -> &Path {
+        &self.stream_dir
+    }
+
+    pub fn store(&self) -> &Store {
+        self.env.store
+    }
+
+    pub fn settings(&self) -> &Settings {
+        self.env.settings
+    }
+
+    pub fn tool(&self, tool: Tool) -> Result<PathBuf> {
+        self.env
+            .tools
+            .locate(tool)
+            .map(|located| located.path)
+            .ok_or(Error::ToolMissing(tool))
+    }
+
+    pub fn set_stream_info(&mut self, info: StreamInfo) -> Result<()> {
+        self.env.store.set_stream_info(self.stream.id, &info)?;
+        self.stream.title = info.title;
+        self.stream.channel = info.channel;
+        self.stream.duration_s = info.duration_s;
+        Ok(())
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub fn check_cancelled(&self) -> Result<()> {
+        if self.cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Records how far the stage is, `0.0..=1.0`. Cheap to call often: the database and
+    /// listeners only see changes of at least 1% or ones at least 250 ms apart.
+    pub fn progress(&mut self, fraction: f64, message: Option<&str>) -> Result<()> {
+        let fraction = fraction.clamp(0.0, 1.0);
+        if !self.throttle.admit(Instant::now(), fraction, message) {
+            return Ok(());
+        }
+        self.env
+            .store
+            .set_job_progress(self.stream.id, self.stage, fraction)?;
+        (self.on_event)(Event::Progress {
+            stream_id: self.stream.id,
+            stage: self.stage,
+            fraction,
+            message: message.map(str::to_string),
+        });
+        Ok(())
+    }
+
+    /// Runs `tool` to completion and returns its output, killing it if the stage is cancelled.
+    /// A non-zero exit becomes [`Error::ToolFailed`] with the last line of its stderr.
+    pub fn run_tool(&self, tool: Tool, command: &mut Command) -> Result<Vec<u8>> {
+        let output = self.output(command)?;
+        if output.status.success() {
+            return Ok(output.stdout);
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .map(|line| line.strip_prefix("ERROR: ").unwrap_or(line).to_string())
+            .unwrap_or_else(|| output.status.to_string());
+        Err(Error::ToolFailed { tool, message })
+    }
+
+    pub fn output(&self, command: &mut Command) -> Result<Output> {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Own process group, so a terminal Ctrl-C reaches berber only and the
+        // child stops through cancellation rather than failing the stage first.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(command, 0);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(command, 0x0000_0200);
+
+        let program = PathBuf::from(command.get_program());
+        let mut child = command.spawn().map_err(Error::io(&program))?;
+        let stdout = child.stdout.take().map(drain);
+        let stderr = child.stderr.take().map(drain);
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(Error::io(&program))? {
+                break status;
+            }
+            if self.cancelled() {
+                kill(&mut child);
+                return Err(Error::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        let collect = |reader: Option<thread::JoinHandle<Vec<u8>>>| {
+            reader
+                .and_then(|reader| reader.join().ok())
+                .unwrap_or_default()
+        };
+        Ok(Output {
+            status,
+            stdout: collect(stdout),
+            stderr: collect(stderr),
+        })
+    }
+}
+
+/// Kills the whole process group: the yt-dlp release binary unpacks itself and runs
+/// as a child process, which would outlive a kill of the parent alone.
+fn kill(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: kill(2) only takes integers; the child was started as the leader of group `pid`.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        buf
+    })
+}
+
+const MIN_STEP: f64 = 0.01;
+const MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Default)]
+struct Throttle {
+    last: Option<(Instant, f64)>,
+    message: Option<String>,
+}
+
+impl Throttle {
+    fn admit(&mut self, now: Instant, fraction: f64, message: Option<&str>) -> bool {
+        let admit = match self.last {
+            None => true,
+            Some(_) if message != self.message.as_deref() => true,
+            Some((at, last)) => {
+                let moved = (fraction - last).abs();
+                moved >= MIN_STEP || (moved > 0.0 && now.duration_since(at) >= MIN_INTERVAL)
+            }
+        };
+        if admit {
+            self.last = Some((now, fraction));
+            self.message = message.map(str::to_string);
+        }
+        admit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::Source;
+    use crate::store::Job;
+    use crate::tools::Platform;
+
+    type Behavior = Box<dyn Fn(&mut StageContext) -> Result<()> + Send + Sync>;
+
+    pub(super) struct Fake {
+        pub name: &'static str,
+        pub log: Arc<Mutex<Vec<&'static str>>>,
+        pub behavior: Behavior,
+    }
+
+    impl Stage for Fake {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn run(&self, ctx: &mut StageContext) -> Result<()> {
+            self.log.lock().unwrap().push(self.name);
+            (self.behavior)(ctx)
+        }
+    }
+
+    pub(super) fn fake(
+        name: &'static str,
+        log: &Arc<Mutex<Vec<&'static str>>>,
+        behavior: impl Fn(&mut StageContext) -> Result<()> + Send + Sync + 'static,
+    ) -> Box<dyn Stage> {
+        Box::new(Fake {
+            name,
+            log: log.clone(),
+            behavior: Box::new(behavior),
+        })
+    }
+
+    struct Harness {
+        _home: tempfile::TempDir,
+        store: Store,
+        paths: Paths,
+        tools: Tools,
+        settings: Settings,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let paths = Paths::portable(home.path());
+            let tools = Tools::with(home.path().join("tools"), None, Platform::current());
+            Self {
+                _home: home,
+                store: Store::open_in_memory().unwrap(),
+                paths,
+                tools,
+                settings: Settings::default(),
+            }
+        }
+
+        fn env(&self) -> Env<'_> {
+            Env {
+                store: &self.store,
+                paths: &self.paths,
+                tools: &self.tools,
+                settings: &self.settings,
+            }
+        }
+
+        fn add(&self, vod: &str) -> i64 {
+            let source = Source::Twitch {
+                vod_id: vod.to_string(),
+            };
+            self.store.add_stream(&source).unwrap().stream.id
+        }
+
+        fn run(&self, pipeline: &Pipeline, id: i64, cancel: &Cancel) -> (Outcome, Vec<Event>) {
+            let mut events = Vec::new();
+            let outcome = pipeline
+                .run_stream(self.env(), id, cancel, &mut |event| events.push(event))
+                .unwrap();
+            (outcome, events)
+        }
+
+        fn jobs(&self, id: i64) -> Vec<(String, JobStatus)> {
+            self.store
+                .jobs(id)
+                .unwrap()
+                .into_iter()
+                .map(|Job { stage, status, .. }| (stage, status))
+                .collect()
+        }
+
+        fn status(&self, id: i64) -> StreamStatus {
+            self.store.stream(id).unwrap().unwrap().status
+        }
+    }
+
+    fn ok(_: &mut StageContext) -> Result<()> {
+        Ok(())
+    }
+
+    fn statuses(pairs: &[(&str, JobStatus)]) -> Vec<(String, JobStatus)> {
+        pairs.iter().map(|&(s, j)| (s.to_string(), j)).collect()
+    }
+
+    #[test]
+    fn runs_stages_in_order_and_skips_done_ones() {
+        let h = Harness::new();
+        let id = h.add("1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = Pipeline::new(vec![
+            fake("a", &log, ok),
+            fake("b", &log, ok),
+            fake("c", &log, ok),
+        ]);
+        assert_eq!(pipeline.stage_names(), ["a", "b", "c"]);
+
+        h.store.ensure_jobs(id, &["a", "b", "c"]).unwrap();
+        h.store
+            .set_job_status(id, "b", JobStatus::Done, None)
+            .unwrap();
+
+        let (outcome, events) = h.run(&pipeline, id, &Cancel::default());
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(*log.lock().unwrap(), ["a", "c"]);
+        assert_eq!(
+            events,
+            [
+                Event::StageStarted {
+                    stream_id: id,
+                    stage: "a"
+                },
+                Event::StageFinished {
+                    stream_id: id,
+                    stage: "a"
+                },
+                Event::StageStarted {
+                    stream_id: id,
+                    stage: "c"
+                },
+                Event::StageFinished {
+                    stream_id: id,
+                    stage: "c"
+                },
+                Event::StreamFinished { stream_id: id },
+            ]
+        );
+        assert_eq!(
+            h.jobs(id),
+            statuses(&[
+                ("a", JobStatus::Done),
+                ("b", JobStatus::Done),
+                ("c", JobStatus::Done)
+            ])
+        );
+        assert_eq!(h.status(id), StreamStatus::Done);
+        assert!(h.paths.stream_dir_path(id).is_dir());
+
+        log.lock().unwrap().clear();
+        let (outcome, events) = h.run(&pipeline, id, &Cancel::default());
+        assert_eq!(outcome, Outcome::Done);
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(events, [Event::StreamFinished { stream_id: id }]);
+    }
+
+    #[test]
+    fn failure_stops_and_records_the_error_then_retry_resumes() {
+        let h = Harness::new();
+        let id = h.add("1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(AtomicBool::new(true));
+        let should_fail = fail.clone();
+        let pipeline = Pipeline::new(vec![
+            fake("a", &log, ok),
+            fake("b", &log, move |_| {
+                if should_fail.load(Ordering::Relaxed) {
+                    Err(Error::ToolMissing(Tool::YtDlp))
+                } else {
+                    Ok(())
+                }
+            }),
+            fake("c", &log, ok),
+        ]);
+
+        let (outcome, events) = h.run(&pipeline, id, &Cancel::default());
+        let error = "yt-dlp is not installed; run `berber tools install`".to_string();
+        assert_eq!(
+            outcome,
+            Outcome::Failed {
+                stage: "b",
+                error: error.clone()
+            }
+        );
+        assert_eq!(*log.lock().unwrap(), ["a", "b"]);
+        assert_eq!(
+            events.last(),
+            Some(&Event::StreamFailed {
+                stream_id: id,
+                stage: Some("b"),
+                error: error.clone()
+            })
+        );
+        assert_eq!(
+            h.jobs(id),
+            statuses(&[
+                ("a", JobStatus::Done),
+                ("b", JobStatus::Failed),
+                ("c", JobStatus::Pending)
+            ])
+        );
+        let jobs = h.store.jobs(id).unwrap();
+        assert_eq!(jobs[1].error.as_deref(), Some(error.as_str()));
+        let stream = h.store.stream(id).unwrap().unwrap();
+        assert_eq!(stream.status, StreamStatus::Failed);
+        assert_eq!(stream.error.as_deref(), Some(error.as_str()));
+
+        fail.store(false, Ordering::Relaxed);
+        log.lock().unwrap().clear();
+        let (outcome, _) = h.run(&pipeline, id, &Cancel::default());
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(*log.lock().unwrap(), ["b", "c"]);
+        let stream = h.store.stream(id).unwrap().unwrap();
+        assert_eq!((stream.status, stream.error), (StreamStatus::Done, None));
+        assert_eq!(h.store.jobs(id).unwrap()[1].error, None);
+    }
+
+    #[test]
+    fn cancel_mid_stage_then_resume_from_that_stage() {
+        let h = Harness::new();
+        let id = h.add("1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Cancel::default();
+        let first_run = cancel.clone();
+        let pipeline = Pipeline::new(vec![
+            fake("a", &log, ok),
+            fake("b", &log, move |ctx| {
+                ctx.progress(0.3, None)?;
+                first_run.cancel();
+                ctx.check_cancelled()?;
+                ctx.progress(1.0, None)
+            }),
+            fake("c", &log, ok),
+        ]);
+
+        let (outcome, events) = h.run(&pipeline, id, &cancel);
+        assert_eq!(outcome, Outcome::Cancelled { stage: "b" });
+        assert_eq!(*log.lock().unwrap(), ["a", "b"]);
+        assert_eq!(
+            events.last(),
+            Some(&Event::StreamCancelled {
+                stream_id: id,
+                stage: Some("b")
+            })
+        );
+        assert_eq!(
+            h.jobs(id),
+            statuses(&[
+                ("a", JobStatus::Done),
+                ("b", JobStatus::Cancelled),
+                ("c", JobStatus::Pending)
+            ])
+        );
+        assert_eq!(h.store.jobs(id).unwrap()[1].progress, 0.3);
+        assert_eq!(h.status(id), StreamStatus::Queued);
+
+        log.lock().unwrap().clear();
+        let (outcome, _) = h.run(&pipeline, id, &Cancel::default());
+        assert_eq!(outcome, Outcome::Done);
+        assert_eq!(*log.lock().unwrap(), ["b", "c"]);
+        assert_eq!(h.status(id), StreamStatus::Done);
+    }
+
+    #[test]
+    fn a_stage_error_after_cancel_counts_as_cancelled() {
+        let h = Harness::new();
+        let id = h.add("1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let cancel = Cancel::default();
+        let trigger = cancel.clone();
+        let pipeline = Pipeline::new(vec![fake("a", &log, move |_| {
+            trigger.cancel();
+            Err(Error::ToolFailed {
+                tool: Tool::Ffmpeg,
+                message: "killed".into(),
+            })
+        })]);
+        let (outcome, _) = h.run(&pipeline, id, &cancel);
+        assert_eq!(outcome, Outcome::Cancelled { stage: "a" });
+        assert_eq!(h.jobs(id), statuses(&[("a", JobStatus::Cancelled)]));
+    }
+
+    #[test]
+    fn already_cancelled_runs_nothing() {
+        let h = Harness::new();
+        let id = h.add("1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = Pipeline::new(vec![fake("a", &log, ok)]);
+        let cancel = Cancel::default();
+        cancel.cancel();
+        let (outcome, _) = h.run(&pipeline, id, &cancel);
+        assert_eq!(outcome, Outcome::Cancelled { stage: "a" });
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_stream_is_an_error() {
+        let h = Harness::new();
+        let pipeline = Pipeline::new(Vec::new());
+        let result = pipeline.run_stream(h.env(), 42, &Cancel::default(), &mut |_| {});
+        assert!(matches!(result, Err(Error::StreamNotFound(42))));
+    }
+
+    #[test]
+    fn context_updates_stream_info_and_reports_missing_tools() {
+        let h = Harness::new();
+        let id = h.add("1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = Pipeline::new(vec![fake("a", &log, |ctx| {
+            assert!(
+                ctx.stream_dir()
+                    .ends_with(format!("streams/{}", ctx.stream().id))
+            );
+            assert!(matches!(
+                ctx.tool(Tool::YtDlp),
+                Err(Error::ToolMissing(Tool::YtDlp))
+            ));
+            ctx.set_stream_info(StreamInfo {
+                title: Some("t".into()),
+                channel: None,
+                duration_s: Some(1.5),
+            })?;
+            assert_eq!(ctx.stream().title.as_deref(), Some("t"));
+            Ok(())
+        })]);
+        let (outcome, _) = h.run(&pipeline, id, &Cancel::default());
+        assert_eq!(outcome, Outcome::Done);
+        let stream = h.store.stream(id).unwrap().unwrap();
+        assert_eq!(
+            (stream.title.as_deref(), stream.duration_s),
+            (Some("t"), Some(1.5))
+        );
+    }
+
+    #[test]
+    fn progress_is_throttled() {
+        let h = Harness::new();
+        let id = h.add("1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = Pipeline::new(vec![fake("a", &log, |ctx| {
+            for i in 0..=10_000 {
+                ctx.progress(f64::from(i) / 10_000.0, None)?;
+            }
+            Ok(())
+        })]);
+        let (_, events) = h.run(&pipeline, id, &Cancel::default());
+        let fractions: Vec<f64> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Progress { fraction, .. } => Some(*fraction),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            (100..=110).contains(&fractions.len()),
+            "{} progress events",
+            fractions.len()
+        );
+        assert_eq!(fractions.first(), Some(&0.0));
+        assert!(fractions.windows(2).all(|w| w[1] > w[0]));
+    }
+
+    #[test]
+    fn throttle_rules() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut throttle = Throttle::default();
+        assert!(throttle.admit(ms(0), 0.0, None));
+        assert!(!throttle.admit(ms(10), 0.005, None));
+        assert!(throttle.admit(ms(20), 0.01, None));
+        assert!(!throttle.admit(ms(100), 0.012, None));
+        assert!(throttle.admit(ms(270), 0.012, None));
+        assert!(!throttle.admit(ms(1000), 0.012, None), "unchanged");
+        assert!(throttle.admit(ms(1001), 0.012, Some("downloading")));
+        assert!(!throttle.admit(ms(1002), 0.013, Some("downloading")));
+        assert!(throttle.admit(ms(1003), 0.013, None));
+    }
+}

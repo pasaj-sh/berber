@@ -124,3 +124,54 @@ fn tools_without_any_installed() {
         "{update}"
     );
 }
+
+#[test]
+fn run_and_status_without_tools() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let empty = home.join("empty-path");
+    std::fs::create_dir(&empty).unwrap();
+    let video = home.join("vod.mp4");
+    std::fs::write(&video, b"").unwrap();
+
+    assert_eq!(
+        stdout(home, &["run"]),
+        "nothing to run; every stream is done\n"
+    );
+    stdout(home, &["add", video.to_str().unwrap()]);
+
+    let output = berber(home)
+        .env("PATH", &empty)
+        .args(["run"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let out = String::from_utf8(output.stdout).unwrap();
+    let err = String::from_utf8(output.stderr).unwrap();
+    let missing = "ffprobe is not installed; run `berber tools install`";
+    assert!(out.contains("#1 metadata...\n"), "{out}");
+    assert!(
+        out.contains(&format!("#1 metadata failed: {missing}")),
+        "{out}"
+    );
+    assert!(err.contains("1 of 1 streams failed"), "{err}");
+
+    let status = stdout(home, &["status", "1"]);
+    let lines: Vec<&str> = status.lines().collect();
+    let video = video.canonicalize().unwrap();
+    assert_eq!(lines[0], format!("#1 {}", video.display()), "{status}");
+    assert!(status.contains("  kind      file  "), "{status}");
+    assert!(status.contains("  duration  -\n"), "{status}");
+    assert!(status.contains("  status    failed\n"), "{status}");
+    let metadata = lines.iter().find(|l| l.starts_with("metadata")).unwrap();
+    let words: Vec<&str> = metadata.split_whitespace().take(3).collect();
+    assert_eq!(words, ["metadata", "failed", "0%"], "{status}");
+    assert!(metadata.ends_with(missing), "{status}");
+
+    assert!(stdout(home, &["list"]).contains("failed"));
+    let err = stderr_of_failure(home, &["status", "9"]);
+    assert!(err.contains("no stream #9"), "{err}");
+    let err = stderr_of_failure(home, &["run", "9"]);
+    assert!(err.contains("no stream #9"), "{err}");
+}
