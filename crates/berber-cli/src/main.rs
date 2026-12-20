@@ -2,7 +2,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use berber_core::store::Stream;
-use berber_core::{Paths, Settings, Source, Store};
+use berber_core::tools::UpdateOutcome;
+use berber_core::{Paths, Settings, Source, Store, Tools};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -34,6 +35,19 @@ enum Command {
     },
     /// Show where berber keeps its files
     Paths,
+    /// Show, install or update ffmpeg, ffprobe and yt-dlp
+    Tools {
+        #[command(subcommand)]
+        action: Option<ToolsAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolsAction {
+    /// Download whichever tools are missing
+    Install,
+    /// Update the tools berber downloaded; tools found on PATH are left alone
+    Update,
 }
 
 #[derive(Subcommand)]
@@ -75,6 +89,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("config file: {}", paths.config_path().display());
             Ok(())
         }
+        Command::Tools { action } => tools(&paths, action),
     }
 }
 
@@ -154,4 +169,113 @@ fn config(paths: &Paths, action: Option<ConfigAction>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn tools(paths: &Paths, action: Option<ToolsAction>) -> Result<()> {
+    let tools = Tools::new(paths)?;
+    match action {
+        None => print_tools(&tools),
+        Some(ToolsAction::Install) => {
+            let missing = tools.missing();
+            if missing.is_empty() {
+                println!("all tools are installed");
+            } else {
+                let names: Vec<&str> = missing.iter().map(|t| t.as_str()).collect();
+                println!(
+                    "installing {} into {}",
+                    names.join(", "),
+                    tools.dir().display()
+                );
+                tools.install(&missing, &mut DownloadPrinter::default())?;
+                println!();
+            }
+            print_tools(&tools);
+        }
+        Some(ToolsAction::Update) => {
+            for update in tools.update(&mut DownloadPrinter::default())? {
+                let message = match update.outcome {
+                    UpdateOutcome::Missing => "missing; run `berber tools install`".to_string(),
+                    UpdateOutcome::System(path) => {
+                        format!("system-managed, left alone ({})", path.display())
+                    }
+                    UpdateOutcome::UpToDate(version) => {
+                        format!("up to date ({})", version.as_deref().unwrap_or("?"))
+                    }
+                    UpdateOutcome::Updated { from, to } => format!(
+                        "updated {} -> {}",
+                        from.as_deref().unwrap_or("?"),
+                        to.as_deref().unwrap_or("?")
+                    ),
+                };
+                println!("{:<8} {message}", update.tool.as_str());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn print_tools(tools: &Tools) {
+    let rows: Vec<[String; 5]> = tools
+        .status()
+        .into_iter()
+        .map(|status| {
+            let tool = status.tool.to_string();
+            match status.located {
+                None => [tool, "missing".into(), "-".into(), "-".into(), "-".into()],
+                Some(located) => [
+                    tool,
+                    "ok".into(),
+                    located.origin.to_string(),
+                    status.version.unwrap_or_else(|| "?".into()),
+                    located.path.display().to_string(),
+                ],
+            }
+        })
+        .collect();
+    let width = rows
+        .iter()
+        .map(|row| row[3].len())
+        .max()
+        .unwrap_or(0)
+        .max(7);
+    println!(
+        "{:<8} {:<7}  {:<7}  {:<width$}  PATH",
+        "TOOL", "STATUS", "SOURCE", "VERSION"
+    );
+    for [tool, status, origin, version, path] in rows {
+        println!("{tool:<8} {status:<7}  {origin:<7}  {version:<width$}  {path}");
+    }
+}
+
+#[derive(Default)]
+struct DownloadPrinter {
+    file: String,
+    step: Option<u64>,
+}
+
+impl berber_core::tools::Progress for DownloadPrinter {
+    fn download(&mut self, file: &str, done: u64, total: Option<u64>) {
+        if file != self.file {
+            self.file = file.to_string();
+            self.step = None;
+        }
+        let step = match total {
+            Some(total) if total > 0 => done * 10 / total,
+            _ => done / (10 << 20),
+        };
+        if self.step == Some(step) {
+            return;
+        }
+        self.step = Some(step);
+        let mb = |bytes: u64| bytes as f64 / 1_048_576.0;
+        match total {
+            Some(total) if total > 0 => println!(
+                "  {file} {:>3}%  {:.1} / {:.1} MB",
+                step * 10,
+                mb(done),
+                mb(total)
+            ),
+            _ => println!("  {file} {:.1} MB", mb(done)),
+        }
+    }
 }

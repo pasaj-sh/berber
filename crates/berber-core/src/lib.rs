@@ -8,9 +8,11 @@ pub mod paths;
 pub mod settings;
 pub mod source;
 pub mod store;
+pub mod tools;
 
 pub use error::{Error, Result};
 pub use paths::Paths;
 pub use settings::Settings;
 pub use source::{Source, SourceKind};
 pub use store::Store;
+pub use tools::{Tool, Tools};

@@ -88,3 +88,39 @@ fn add_list_config_remove() {
     assert_eq!(list.lines().count(), 2, "{list}");
     assert!(!list.contains("twitch"), "{list}");
 }
+
+#[test]
+fn tools_without_any_installed() {
+    let home = tempfile::tempdir().unwrap();
+    let empty = home.path().join("empty-path");
+    std::fs::create_dir(&empty).unwrap();
+    let run = |args: &[&str]| {
+        let output = berber(home.path())
+            .env("PATH", &empty)
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let status = run(&["tools"]);
+    let lines: Vec<&str> = status.lines().collect();
+    assert_eq!(lines.len(), 4, "{status}");
+    assert!(lines[0].starts_with("TOOL"), "{status}");
+    for (line, tool) in lines[1..].iter().zip(["ffmpeg", "ffprobe", "yt-dlp"]) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(words, [tool, "missing", "-", "-", "-"], "{status}");
+    }
+    assert!(home.path().join("data/tools").is_dir());
+
+    let update = run(&["tools", "update"]);
+    assert_eq!(update.lines().count(), 3, "{update}");
+    assert!(
+        update
+            .lines()
+            .all(|line| line.ends_with("missing; run `berber tools install`")),
+        "{update}"
+    );
+}

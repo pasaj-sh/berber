@@ -45,6 +45,48 @@ pub enum Error {
     NonUtf8Path(PathBuf),
     #[error("no stream #{0}")]
     StreamNotFound(i64),
+    #[error(
+        "berber cannot download {tool} for {os}/{arch}; install it yourself and make sure it is on PATH"
+    )]
+    UnsupportedPlatform {
+        tool: &'static str,
+        os: &'static str,
+        arch: &'static str,
+    },
+    #[error(
+        "ffmpeg is not installed and berber does not download it on macOS; \
+         install it with `brew install ffmpeg`"
+    )]
+    FfmpegOnMacos,
+    #[error("{url}: {source}")]
+    Http {
+        url: String,
+        source: Box<ureq::Error>,
+    },
+    #[error("downloading {file}: {source}")]
+    Download {
+        file: String,
+        source: std::io::Error,
+    },
+    #[error("release {release} has no file named {asset}")]
+    AssetMissing { release: String, asset: String },
+    #[error("{file} is not listed in {list}")]
+    ChecksumMissing { file: String, list: String },
+    #[error(
+        "checksum mismatch for {file}: expected {expected}, got {actual}; the download was deleted"
+    )]
+    ChecksumMismatch {
+        file: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("{archive}: {message}")]
+    Archive { archive: String, message: String },
+    #[error("invalid tools manifest {path}: {source}")]
+    ManifestParse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
 }
 
 impl Error {
