@@ -4,7 +4,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 use super::{Cancel, Env, Event, Pipeline};
-use crate::{Paths, Result, Settings, Store, Tools};
+use crate::{Failure, Paths, Result, Settings, Store, Tools};
 
 /// Runs queued streams through a [`Pipeline`] one at a time on a background thread.
 pub struct Worker {
@@ -162,7 +162,7 @@ fn work(shared: &Shared, pipeline: &Pipeline, env: Env<'_>) {
             send(Event::StreamFailed {
                 stream_id,
                 stage: None,
-                error: err.to_string(),
+                error: Failure::from(&err),
             });
         }
         shared
@@ -276,7 +276,7 @@ mod tests {
         let (_home, paths, ids) = setup(1);
         let log = Arc::new(Mutex::new(Vec::new()));
         let pipeline = Pipeline::new(vec![fake("wait", &log, |ctx| {
-            ctx.progress(0.5, Some("waiting"))?;
+            ctx.progress(0.5, Some(crate::Message::MeasuringLoudness))?;
             while !ctx.cancelled() {
                 thread::sleep(Duration::from_millis(5));
             }
@@ -292,7 +292,7 @@ mod tests {
                 stream_id: ids[0],
                 stage: "wait",
                 fraction: 0.5,
-                message: Some("waiting".into())
+                message: Some(crate::Message::MeasuringLoudness)
             }
         );
         assert!(worker.cancel(ids[0]));
@@ -310,7 +310,10 @@ mod tests {
             Event::StreamFailed {
                 stream_id: 404,
                 stage: None,
-                error: "no stream #404".into()
+                error: Failure {
+                    kind: crate::ErrorKind::StreamNotFound,
+                    message: "no stream #404".into()
+                }
             }
         );
         worker.shutdown();

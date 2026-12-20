@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::store::{JobStatus, Stream, StreamInfo, StreamStatus};
-use crate::{Error, Paths, Result, Settings, Store, Tool, Tools};
+use crate::{Error, Failure, Message, Paths, Result, Settings, Store, Tool, Tools};
 
 pub mod ask;
 mod audio;
@@ -48,17 +48,32 @@ pub trait Stage: Send + Sync {
     fn run(&self, ctx: &mut StageContext) -> Result<()>;
 }
 
+/// What a running pipeline tells whoever listens: a [`Worker`]'s receiver gets every event
+/// of every stream it runs.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     StageStarted {
         stream_id: i64,
         stage: &'static str,
     },
+    /// How far the stage is, `0.0..=1.0`, with what it is doing.
     Progress {
         stream_id: i64,
         stage: &'static str,
         fraction: f64,
-        message: Option<String>,
+        message: Option<Message>,
+    },
+    /// The shorts stage stored a short: it can be listed, played once rendered, and decided on.
+    ShortReady {
+        stream_id: i64,
+        short_id: i64,
+        position: i64,
+    },
+    /// How far one short's video is; `1.0` once it is written.
+    RenderProgress {
+        stream_id: i64,
+        short_id: i64,
+        fraction: f64,
     },
     StageFinished {
         stream_id: i64,
@@ -71,7 +86,7 @@ pub enum Event {
     StreamFailed {
         stream_id: i64,
         stage: Option<&'static str>,
-        error: String,
+        error: Failure,
     },
     /// `stage` is `None` when the stream was taken off the queue before it started.
     StreamCancelled {
@@ -85,6 +100,8 @@ impl Event {
         match *self {
             Self::StageStarted { stream_id, .. }
             | Self::Progress { stream_id, .. }
+            | Self::ShortReady { stream_id, .. }
+            | Self::RenderProgress { stream_id, .. }
             | Self::StageFinished { stream_id, .. }
             | Self::StreamFinished { stream_id }
             | Self::StreamFailed { stream_id, .. }
@@ -103,7 +120,7 @@ impl Event {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Done,
-    Failed { stage: &'static str, error: String },
+    Failed { stage: &'static str, error: Failure },
     Cancelled { stage: &'static str },
 }
 
@@ -223,9 +240,8 @@ impl Pipeline {
                 }
                 Err(Error::Cancelled) => return cancelled(store, stream_id, name, on_event),
                 Err(err) => {
-                    let error = err.to_string();
-                    store.set_job_status(stream_id, name, JobStatus::Failed, Some(&error))?;
-                    store.set_stream_status(stream_id, StreamStatus::Failed, Some(&error))?;
+                    let error = Failure::from(&err);
+                    store.record_failure(stream_id, name, &error)?;
                     on_event(Event::StreamFailed {
                         stream_id,
                         stage: Some(name),
@@ -361,9 +377,12 @@ impl StageContext<'_> {
 
     /// Records how far the stage is, `0.0..=1.0`. Cheap to call often: the database and
     /// listeners only see changes of at least 1% or ones at least 250 ms apart.
-    pub fn progress(&mut self, fraction: f64, message: Option<&str>) -> Result<()> {
+    pub fn progress(&mut self, fraction: f64, message: Option<Message>) -> Result<()> {
         let fraction = fraction.clamp(0.0, 1.0);
-        if !self.throttle.admit(Instant::now(), fraction, message) {
+        if !self
+            .throttle
+            .admit(Instant::now(), fraction, message.as_ref())
+        {
             return Ok(());
         }
         if self.recorded {
@@ -375,9 +394,26 @@ impl StageContext<'_> {
             stream_id: self.stream.id,
             stage: self.stage,
             fraction,
-            message: message.map(str::to_string),
+            message,
         });
         Ok(())
+    }
+
+    pub fn short_ready(&mut self, short_id: i64, position: i64) {
+        (self.on_event)(Event::ShortReady {
+            stream_id: self.stream.id,
+            short_id,
+            position,
+        });
+    }
+
+    /// Not throttled: callers report a few times a second at most.
+    pub fn render_progress(&mut self, short_id: i64, fraction: f64) {
+        (self.on_event)(Event::RenderProgress {
+            stream_id: self.stream.id,
+            short_id,
+            fraction: fraction.clamp(0.0, 1.0),
+        });
     }
 
     /// Runs `tool` to completion and returns its output, killing it if the stage is cancelled.
@@ -537,14 +573,14 @@ const MIN_INTERVAL: Duration = Duration::from_millis(250);
 #[derive(Debug, Default)]
 struct Throttle {
     last: Option<(Instant, f64)>,
-    message: Option<String>,
+    message: Option<Message>,
 }
 
 impl Throttle {
-    fn admit(&mut self, now: Instant, fraction: f64, message: Option<&str>) -> bool {
+    fn admit(&mut self, now: Instant, fraction: f64, message: Option<&Message>) -> bool {
         let admit = match self.last {
             None => true,
-            Some(_) if message != self.message.as_deref() => true,
+            Some(_) if message != self.message.as_ref() => true,
             Some((at, last)) => {
                 let moved = (fraction - last).abs();
                 moved >= MIN_STEP || (moved > 0.0 && now.duration_since(at) >= MIN_INTERVAL)
@@ -552,7 +588,7 @@ impl Throttle {
         };
         if admit {
             self.last = Some((now, fraction));
-            self.message = message.map(str::to_string);
+            self.message = message.cloned();
         }
         admit
     }
@@ -737,6 +773,110 @@ mod tests {
     }
 
     #[test]
+    fn a_ui_hears_shorts_as_they_are_stored_and_rendered() {
+        let h = Harness::new();
+        let id = h.add("1");
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let new_short = |start: f64| crate::store::NewShort {
+            ranges: vec![(start, start + 40.0)],
+            score: 8.0,
+            title: format!("short at {start}"),
+            description: String::new(),
+            why: String::new(),
+            chat_message: None,
+            model: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: None,
+        };
+        let pipeline = Pipeline::new(vec![
+            fake("shorts", &log, move |ctx| {
+                let total = 2;
+                for done in 1..=total {
+                    ctx.progress(
+                        done as f64 / total as f64 * 0.9,
+                        Some(Message::CandidatesCut { done, total }),
+                    )?;
+                }
+                let id = ctx.stream().id;
+                let sync = ctx
+                    .store()
+                    .sync_shorts(id, &[new_short(100.0), new_short(300.0)])?;
+                for short_id in sync.stored {
+                    let short = ctx.store().short(short_id)?;
+                    ctx.short_ready(short.id, short.position);
+                }
+                Ok(())
+            }),
+            fake("render", &log, |ctx| {
+                for short in ctx.store().shorts(ctx.stream().id)? {
+                    for fraction in [0.0, 0.5, 1.0] {
+                        ctx.render_progress(short.id, fraction);
+                    }
+                }
+                Ok(())
+            }),
+        ]);
+        let (outcome, events) = h.run(&pipeline, id, &Cancel::default());
+        assert_eq!(outcome, Outcome::Done);
+        let shorts = h.store.shorts(id).unwrap();
+        let (one, two) = (shorts[0].id, shorts[1].id);
+        let progress = |fraction: f64, done: usize| Event::Progress {
+            stream_id: id,
+            stage: "shorts",
+            fraction,
+            message: Some(Message::CandidatesCut { done, total: 2 }),
+        };
+        let render = |short_id: i64, fraction: f64| Event::RenderProgress {
+            stream_id: id,
+            short_id,
+            fraction,
+        };
+        assert_eq!(
+            events,
+            [
+                Event::StageStarted {
+                    stream_id: id,
+                    stage: "shorts"
+                },
+                progress(0.45, 1),
+                progress(0.9, 2),
+                Event::ShortReady {
+                    stream_id: id,
+                    short_id: one,
+                    position: 1
+                },
+                Event::ShortReady {
+                    stream_id: id,
+                    short_id: two,
+                    position: 2
+                },
+                Event::StageFinished {
+                    stream_id: id,
+                    stage: "shorts"
+                },
+                Event::StageStarted {
+                    stream_id: id,
+                    stage: "render"
+                },
+                render(one, 0.0),
+                render(one, 0.5),
+                render(one, 1.0),
+                render(two, 0.0),
+                render(two, 0.5),
+                render(two, 1.0),
+                Event::StageFinished {
+                    stream_id: id,
+                    stage: "render"
+                },
+                Event::StreamFinished { stream_id: id },
+            ]
+        );
+        assert!(events.iter().all(|event| event.stream_id() == id));
+        assert_eq!(events.iter().filter(|e| e.is_terminal()).count(), 1);
+    }
+
+    #[test]
     fn failure_stops_and_records_the_error_then_retry_resumes() {
         let h = Harness::new();
         let id = h.add("1");
@@ -756,7 +896,10 @@ mod tests {
         ]);
 
         let (outcome, events) = h.run(&pipeline, id, &Cancel::default());
-        let error = "yt-dlp is not installed; run `berber tools install`".to_string();
+        let error = Failure {
+            kind: crate::ErrorKind::ToolMissing,
+            message: "yt-dlp is not installed; run `berber tools install`".into(),
+        };
         assert_eq!(
             outcome,
             Outcome::Failed {
@@ -782,10 +925,12 @@ mod tests {
             ])
         );
         let jobs = h.store.jobs(id).unwrap();
-        assert_eq!(jobs[1].error.as_deref(), Some(error.as_str()));
+        assert_eq!(jobs[1].error.as_deref(), Some(error.message.as_str()));
+        assert_eq!(jobs[1].error_kind, Some(error.kind));
         let stream = h.store.stream(id).unwrap().unwrap();
         assert_eq!(stream.status, StreamStatus::Failed);
-        assert_eq!(stream.error.as_deref(), Some(error.as_str()));
+        assert_eq!(stream.error.as_deref(), Some(error.message.as_str()));
+        assert_eq!(stream.error_kind, Some(error.kind));
 
         fail.store(false, Ordering::Relaxed);
         log.lock().unwrap().clear();
@@ -996,7 +1141,7 @@ mod tests {
             stream_id: id,
             stage: "chat",
             fraction: 1.0,
-            message: Some("no chat for this source".into()),
+            message: Some(Message::NoChat),
         }));
         let stream = h.store.stream(id).unwrap().unwrap();
         assert_eq!(stream.title.as_deref(), Some("clip"));
@@ -1038,7 +1183,8 @@ mod tests {
             panic!("{outcome:?}");
         };
         assert_eq!(stage, "video");
-        assert!(error.contains("clip.mp4 is gone"), "{error}");
+        assert_eq!(error.kind, crate::ErrorKind::VideoMissing);
+        assert!(error.message.contains("clip.mp4 is gone"), "{error}");
     }
 
     #[cfg(unix)]
@@ -1083,7 +1229,10 @@ mod tests {
             outcome,
             Outcome::Failed {
                 stage: "b",
-                error: "ffmpeg failed: bad".into()
+                error: Failure {
+                    kind: crate::ErrorKind::ToolFailed,
+                    message: "ffmpeg failed: bad".into()
+                }
             }
         );
     }
@@ -1099,8 +1248,9 @@ mod tests {
         assert!(!throttle.admit(ms(100), 0.012, None));
         assert!(throttle.admit(ms(270), 0.012, None));
         assert!(!throttle.admit(ms(1000), 0.012, None), "unchanged");
-        assert!(throttle.admit(ms(1001), 0.012, Some("downloading")));
-        assert!(!throttle.admit(ms(1002), 0.013, Some("downloading")));
+        let message = Message::ChoosingFormat;
+        assert!(throttle.admit(ms(1001), 0.012, Some(&message)));
+        assert!(!throttle.admit(ms(1002), 0.013, Some(&message)));
         assert!(throttle.admit(ms(1003), 0.013, None));
     }
 }

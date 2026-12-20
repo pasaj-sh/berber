@@ -1,5 +1,5 @@
 use super::{Stage, StageContext};
-use crate::{Result, chat, platform};
+use crate::{Message, Result, chat, platform};
 
 /// Saves the chat replay as `chat.jsonl`. A source without chat leaves no file, so a
 /// finished stage with no file means "this stream has no chat".
@@ -15,10 +15,12 @@ impl Stage for Chat {
         match platform::for_source(&ctx.stream().source).fetch_chat(ctx)? {
             Some(messages) => {
                 chat::write(&path, &messages)?;
-                let summary = format!("{} messages", messages.len());
-                ctx.progress(1.0, Some(&summary))
+                let summary = Message::ChatFetched {
+                    messages: messages.len(),
+                };
+                ctx.progress(1.0, Some(summary))
             }
-            None => ctx.progress(1.0, Some("no chat for this source")),
+            None => ctx.progress(1.0, Some(Message::NoChat)),
         }
     }
 }

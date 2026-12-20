@@ -9,7 +9,7 @@ use crate::moments::{self, Candidate, Candidates, Timeline, clock, parse_clock};
 use crate::profile::{FIND_INSTRUCTION, Kind};
 use crate::settings::{LlmEffort, LlmModel, Profile};
 use crate::signals::{self, Signals};
-use crate::{Error, Result, chat, transcript};
+use crate::{Error, Message, Result, chat, transcript};
 
 /// Seconds of stream per question...
 const WINDOW_S: f64 = 20.0 * 60.0;
@@ -146,10 +146,13 @@ impl Stage for Moments {
             .collect();
         let todo: Vec<usize> = (0..windows.len()).filter(|&i| found[i].is_none()).collect();
         let mut finished = windows.len() - todo.len();
-        let progress = |finished: usize| format!("{finished} of {} windows", windows.len());
+        let progress = |done: usize| Message::WindowsRead {
+            done,
+            total: windows.len(),
+        };
         ctx.progress(
             0.95 * finished as f64 / windows.len().max(1) as f64,
-            Some(&progress(finished)),
+            Some(progress(finished)),
         )?;
 
         if !todo.is_empty() {
@@ -194,7 +197,7 @@ impl Stage for Moments {
                 finished += 1;
                 ctx.progress(
                     0.95 * finished as f64 / windows.len() as f64,
-                    Some(&progress(finished)),
+                    Some(progress(finished)),
                 )
             })?;
         }
@@ -222,12 +225,12 @@ impl Stage for Moments {
         }
         .write(&paths.moments_path(id))?;
         ask::record_usage(&paths.usage_path(id), self.name(), spend)?;
-        let summary = format!(
-            "{worth} candidates worth cutting from {} windows; {}",
-            windows.len(),
-            spend.summary()
-        );
-        ctx.progress(1.0, Some(&summary))
+        let summary = Message::MomentsFound {
+            worth_cutting: worth,
+            windows: windows.len(),
+            spend,
+        };
+        ctx.progress(1.0, Some(summary))
     }
 }
 

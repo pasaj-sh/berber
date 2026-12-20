@@ -9,10 +9,10 @@ use std::time::Instant;
 use serde::Deserialize;
 
 use super::{non_empty, parse_json};
-use crate::paths::{available_space, human_bytes};
-use crate::pipeline::{AUDIO_BYTES_PER_SECOND, REPORT_EVERY, StageContext, clock};
+use crate::paths::available_space;
+use crate::pipeline::{AUDIO_BYTES_PER_SECOND, REPORT_EVERY, StageContext};
 use crate::store::StreamInfo;
-use crate::{Error, Result, Tool};
+use crate::{Error, Message, Result, Tool};
 
 const MAX_HEIGHT: u32 = 1080;
 const DOWNLOAD_STEM: &str = "source.download";
@@ -43,7 +43,7 @@ pub(super) fn download(ctx: &mut StageContext, url: &str) -> Result<()> {
     let ffmpeg = ctx.tool(Tool::Ffmpeg)?;
     let format = format_selector(MAX_HEIGHT);
 
-    ctx.progress(0.0, Some("choosing a format"))?;
+    ctx.progress(0.0, Some(Message::ChoosingFormat))?;
     let height = probe_height(ctx, &ytdlp, &format, url)?;
     if let Some(duration) = ctx.stream().duration_s {
         let needed = estimate_bytes(duration, height).saturating_sub(partial_bytes(&dir));
@@ -71,7 +71,7 @@ pub(super) fn download(ctx: &mut StageContext, url: &str) -> Result<()> {
                 && (progress.finished || reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY))
             {
                 reported = Some(Instant::now());
-                ctx.progress(fraction, Some(&progress.message()))?;
+                ctx.progress(fraction, Some(progress.message()))?;
             }
             Ok(())
         },
@@ -207,25 +207,17 @@ impl DownloadProgress {
         }
     }
 
-    fn message(&self) -> String {
+    fn message(&self) -> Message {
         if self.finished {
-            return "finishing the download".into();
+            return Message::FinishingDownload;
         }
-        let mut message = match (self.downloaded, self.total) {
-            (Some(done), Some(total)) => {
-                let about = if self.total_is_estimate { "~" } else { "" };
-                format!("{} of {about}{}", human_bytes(done), human_bytes(total))
-            }
-            (Some(done), None) => human_bytes(done),
-            _ => "downloading".into(),
-        };
-        if let Some(speed) = self.speed.filter(|speed| *speed >= 1.0) {
-            message += &format!(", {}/s", human_bytes(speed as u64));
+        Message::Downloading {
+            done: self.downloaded,
+            total: self.total,
+            total_is_estimate: self.total_is_estimate,
+            bytes_per_s: self.speed,
+            left_s: self.eta,
         }
-        if let Some(eta) = self.eta {
-            message += &format!(", {} left", clock(eta));
-        }
-        message
     }
 }
 
@@ -365,7 +357,7 @@ mod tests {
         );
         assert_eq!(progress.fraction(), Some(132.0 / 1524.0));
         assert_eq!(
-            progress.message(),
+            progress.message().to_string(),
             "52.6 MB of ~606.9 MB, 5.3 MB/s, 0:01:41 left"
         );
 
@@ -373,11 +365,11 @@ mod tests {
             parse_progress("berber-progress downloading 1024 NA 556119792.0 0 1524 1365.9 NA")
                 .unwrap();
         assert_eq!(start.fraction(), Some(0.0));
-        assert_eq!(start.message(), "1.0 KB of ~556.1 MB, 1.4 KB/s");
+        assert_eq!(start.message().to_string(), "1.0 KB of ~556.1 MB, 1.4 KB/s");
 
         let plain = parse_progress("berber-progress downloading 250 1000 NA NA NA NA NA").unwrap();
         assert_eq!(plain.fraction(), Some(0.25));
-        assert_eq!(plain.message(), "250 B of 1.0 KB");
+        assert_eq!(plain.message().to_string(), "250 B of 1.0 KB");
 
         let finished =
             parse_progress("berber-progress finished 603543920 603543920 NA NA NA 12606807.4 NA")
@@ -386,12 +378,12 @@ mod tests {
 
         let unknown = parse_progress("berber-progress downloading NA NA NA NA NA NA NA").unwrap();
         assert_eq!(unknown.fraction(), None);
-        assert_eq!(unknown.message(), "downloading");
+        assert_eq!(unknown.message().to_string(), "downloading");
 
         let resumed =
             parse_progress("berber-progress downloading 2802964568 NA 5.6e9 761 1524 0 NA")
                 .unwrap();
-        assert_eq!(resumed.message(), "2.8 GB of ~5.6 GB");
+        assert_eq!(resumed.message().to_string(), "2.8 GB of ~5.6 GB");
     }
 
     #[test]

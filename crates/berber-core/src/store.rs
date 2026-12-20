@@ -5,8 +5,15 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::chat::ChatMessage;
 use crate::framing::Layout;
 use crate::moments::cut::{self, Ranges};
+use crate::settings::Profile;
 use crate::source::Source;
-use crate::{Error, Result};
+use crate::{Error, ErrorKind, Failure, Result};
+
+mod review;
+
+pub use review::{
+    Action, Decision, RejectReason, SharePlatform, ShortCounts, ShortOrder, ShortQuery,
+};
 
 const MIGRATIONS: &[&str] = &[
     r#"
@@ -64,6 +71,55 @@ ALTER TABLE shorts ADD COLUMN cost_usd REAL;
 ALTER TABLE shorts ADD COLUMN layout TEXT;
 ALTER TABLE shorts ADD COLUMN layout_why TEXT;
 "#,
+    r#"
+ALTER TABLE streams ADD COLUMN profile TEXT;
+ALTER TABLE streams ADD COLUMN error_kind TEXT;
+ALTER TABLE jobs ADD COLUMN error_kind TEXT;
+ALTER TABLE shorts ADD COLUMN reject_note TEXT;
+ALTER TABLE shorts ADD COLUMN original_title TEXT;
+ALTER TABLE shorts ADD COLUMN original_description TEXT;
+ALTER TABLE shorts ADD COLUMN shared_on TEXT;
+ALTER TABLE shorts ADD COLUMN shared_url TEXT;
+ALTER TABLE shorts ADD COLUMN shared_at TEXT;
+ALTER TABLE shorts ADD COLUMN decided_at TEXT;
+
+UPDATE shorts SET reject_note = reject_reason, reject_reason = 'other'
+ WHERE reject_reason IS NOT NULL
+   AND reject_reason NOT IN ('too_long', 'boring', 'cut_badly', 'personal', 'bad_av', 'other');
+UPDATE shorts SET reject_reason = 'other' WHERE status = 'rejected' AND reject_reason IS NULL;
+UPDATE shorts SET reject_reason = NULL WHERE status != 'rejected';
+
+-- No foreign keys: the history outlives the shorts and streams it is about.
+CREATE TABLE decisions (
+    id INTEGER PRIMARY KEY,
+    short_id INTEGER NOT NULL,
+    stream_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    reason TEXT,
+    platform TEXT,
+    text TEXT,
+    profile TEXT,
+    channel TEXT,
+    duration_s REAL NOT NULL,
+    score REAL,
+    title TEXT,
+    learn INTEGER NOT NULL DEFAULT 1,
+    at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX decisions_short ON decisions (short_id, id);
+
+INSERT INTO decisions (short_id, stream_id, action, reason, text, channel, duration_s, score, title)
+SELECT shorts.id, shorts.stream_id,
+       CASE shorts.status WHEN 'approved' THEN 'approve' ELSE 'reject' END,
+       shorts.reject_reason, shorts.reject_note, streams.channel,
+       coalesce((SELECT sum(json_extract(value, '$[1]') - json_extract(value, '$[0]'))
+                 FROM json_each(shorts.ranges)), shorts.end_s - shorts.start_s),
+       shorts.score, shorts.title
+  FROM shorts JOIN streams ON streams.id = shorts.stream_id
+ WHERE shorts.status != 'pending'
+ ORDER BY shorts.id;
+"#,
 ];
 
 text_enum! {
@@ -102,7 +158,10 @@ pub struct Stream {
     pub duration_s: Option<f64>,
     pub status: StreamStatus,
     pub error: Option<String>,
+    pub error_kind: Option<ErrorKind>,
     pub created_at: String,
+    /// The profile its shorts were last cut with.
+    pub profile: Option<Profile>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +172,7 @@ pub struct Job {
     pub status: JobStatus,
     pub progress: f64,
     pub error: Option<String>,
+    pub error_kind: Option<ErrorKind>,
     pub updated_at: String,
 }
 
@@ -128,8 +188,19 @@ pub struct Short {
     pub description: Option<String>,
     pub why: Option<String>,
     pub status: ShortStatus,
-    pub reject_reason: Option<String>,
+    /// Set while the short is rejected.
+    pub reject_reason: Option<RejectReason>,
+    /// The user's own words on the rejection.
+    pub reject_note: Option<String>,
+    /// When it was last approved, rejected or put back to pending.
+    pub decided_at: Option<String>,
     pub shared: bool,
+    pub shared_on: Option<SharePlatform>,
+    pub shared_url: Option<String>,
+    pub shared_at: Option<String>,
+    /// What Claude wrote, kept once the user changes the title; unset while unchanged.
+    pub original_title: Option<String>,
+    pub original_description: Option<String>,
     pub created_at: String,
     /// The parts of the stream the short is made of, in order; `start_s` and `end_s` span them.
     pub ranges: Ranges,
@@ -148,6 +219,11 @@ pub struct Short {
 impl Short {
     pub fn duration(&self) -> f64 {
         cut::duration(&self.ranges)
+    }
+
+    /// The user changed its title or description.
+    pub fn is_edited(&self) -> bool {
+        self.original_title.is_some() || self.original_description.is_some()
     }
 }
 
@@ -176,6 +252,8 @@ pub struct ShortsSync {
     pub decided: usize,
     /// Numbers of the pending shorts the new run no longer makes, now gone.
     pub removed: Vec<i64>,
+    /// Ids of the shorts added or updated, best first.
+    pub stored: Vec<i64>,
 }
 
 impl TryFrom<&Row<'_>> for Stream {
@@ -190,7 +268,9 @@ impl TryFrom<&Row<'_>> for Stream {
             duration_s: row.get("duration_s")?,
             status: row.get("status")?,
             error: row.get("error")?,
+            error_kind: row.get("error_kind")?,
             created_at: row.get("created_at")?,
+            profile: row.get("profile")?,
         })
     }
 }
@@ -206,6 +286,7 @@ impl TryFrom<&Row<'_>> for Job {
             status: row.get("status")?,
             progress: row.get("progress")?,
             error: row.get("error")?,
+            error_kind: row.get("error_kind")?,
             updated_at: row.get("updated_at")?,
         })
     }
@@ -227,7 +308,14 @@ impl TryFrom<&Row<'_>> for Short {
             why: row.get("why")?,
             status: row.get("status")?,
             reject_reason: row.get("reject_reason")?,
+            reject_note: row.get("reject_note")?,
+            decided_at: row.get("decided_at")?,
             shared: row.get("shared")?,
+            shared_on: row.get("shared_on")?,
+            shared_url: row.get("shared_url")?,
+            shared_at: row.get("shared_at")?,
+            original_title: row.get("original_title")?,
+            original_description: row.get("original_description")?,
             created_at: row.get("created_at")?,
             ranges: json_column(row, "ranges")?,
             chat_message: row
@@ -365,8 +453,36 @@ impl Store {
     ) -> Result<()> {
         self.update_stream(
             id,
-            "UPDATE streams SET status = ?2, error = ?3 WHERE id = ?1",
+            "UPDATE streams SET status = ?2, error = ?3, error_kind = NULL WHERE id = ?1",
             params![id, status, error],
+        )
+    }
+
+    /// Marks the stage's job and the stream failed with `failure`, at once.
+    pub fn record_failure(&self, stream_id: i64, stage: &str, failure: &Failure) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE jobs SET status = 'failed', error = ?3, error_kind = ?4,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE stream_id = ?1 AND stage = ?2",
+            params![stream_id, stage, failure.message, failure.kind],
+        )?;
+        let changed = tx.execute(
+            "UPDATE streams SET status = 'failed', error = ?2, error_kind = ?3 WHERE id = ?1",
+            params![stream_id, failure.message, failure.kind],
+        )?;
+        if changed == 0 {
+            return Err(Error::StreamNotFound(stream_id));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_stream_profile(&self, id: i64, profile: Profile) -> Result<()> {
+        self.update_stream(
+            id,
+            "UPDATE streams SET profile = ?2 WHERE id = ?1",
+            params![id, profile],
         )
     }
 
@@ -415,7 +531,7 @@ impl Store {
         error: Option<&str>,
     ) -> Result<()> {
         self.conn.execute(
-            "UPDATE jobs SET status = ?3, error = ?4,
+            "UPDATE jobs SET status = ?3, error = ?4, error_kind = NULL,
                 progress = CASE ?3 WHEN 'running' THEN 0 WHEN 'done' THEN 1 ELSE progress END,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
              WHERE stream_id = ?1 AND stage = ?2",
@@ -450,19 +566,6 @@ impl Store {
         Ok(shorts)
     }
 
-    pub fn set_short_status(
-        &self,
-        id: i64,
-        status: ShortStatus,
-        reject_reason: Option<&str>,
-    ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE shorts SET status = ?2, reject_reason = ?3 WHERE id = ?1",
-            params![id, status, reject_reason],
-        )?;
-        Ok(())
-    }
-
     pub fn set_short_layout(&self, id: i64, layout: Layout, why: Option<&str>) -> Result<()> {
         self.conn.execute(
             "UPDATE shorts SET layout = ?2, layout_why = ?3 WHERE id = ?1",
@@ -472,9 +575,10 @@ impl Store {
     }
 
     /// Replaces the stream's pending shorts with `shorts`, given best first. A pending short
-    /// cut exactly the same way again keeps its id and number; approved and rejected shorts
-    /// are never touched, and a new short that mostly repeats one of them is left out, so a
-    /// rejected moment does not come back. New shorts are numbered after the existing ones.
+    /// cut exactly the same way again keeps its id and number; approved and rejected shorts,
+    /// and ones the user retitled, are never touched, and a new short that mostly repeats one
+    /// of them is left out, so a rejected moment does not come back. New shorts are numbered
+    /// after the existing ones.
     pub fn sync_shorts(&self, stream_id: i64, shorts: &[NewShort]) -> Result<ShortsSync> {
         let existing = self.shorts(stream_id)?;
         let tx = self.conn.unchecked_transaction()?;
@@ -485,7 +589,7 @@ impl Store {
             let same = existing
                 .iter()
                 .find(|old| cut::same_ranges(&old.ranges, &short.ranges));
-            let decided = |old: &&Short| old.status != ShortStatus::Pending;
+            let decided = |old: &&Short| old.status != ShortStatus::Pending || old.is_edited();
             if same.is_some_and(|old| decided(&old))
                 || existing
                     .iter()
@@ -526,6 +630,7 @@ impl Store {
                         ),
                     )?;
                     kept.push(old.id);
+                    sync.stored.push(old.id);
                     sync.updated += 1;
                 }
                 None => {
@@ -544,13 +649,14 @@ impl Store {
                         |row| row.get(0),
                     )?;
                     kept.push(id);
+                    sync.stored.push(id);
                     next += 1;
                     sync.added += 1;
                 }
             }
         }
         for old in &existing {
-            if old.status != ShortStatus::Pending {
+            if old.status != ShortStatus::Pending || old.is_edited() {
                 sync.decided += 1;
             } else if !kept.contains(&old.id) {
                 tx.execute("DELETE FROM shorts WHERE id = ?1", [old.id])?;
@@ -898,18 +1004,75 @@ mod tests {
             [],
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO shorts (stream_id, position, start_s, end_s, status, reject_reason)
+             VALUES (1, 2, 100, 130, 'rejected', 'needs the screen')",
+            [],
+        )
+        .unwrap();
         drop(conn);
 
         let store = Store::open(&path).unwrap();
         assert_eq!(user_version(&store), MIGRATIONS.len() as i64);
         let shorts = store.shorts(1).unwrap();
-        assert_eq!(shorts.len(), 1);
+        assert_eq!(shorts.len(), 2);
         let short = &shorts[0];
         assert_eq!(short.status, ShortStatus::Approved);
         assert!(short.ranges.is_empty());
         assert_eq!(short.chat_message, None);
         assert_eq!((short.input_tokens, short.output_tokens), (0, 0));
         assert_eq!((short.layout, short.layout_why.as_deref()), (None, None));
+        assert!(!short.is_edited());
+        let rejected = &shorts[1];
+        assert_eq!(rejected.reject_reason, Some(RejectReason::Other));
+        assert_eq!(rejected.reject_note.as_deref(), Some("needs the screen"));
+
+        let history: Vec<(Action, Option<RejectReason>, f64)> = shorts
+            .iter()
+            .flat_map(|s| store.decisions(s.id).unwrap())
+            .map(|d| (d.action, d.reason, d.duration_s))
+            .collect();
+        assert_eq!(
+            history,
+            [
+                (Action::Approve, None, 60.0),
+                (Action::Reject, Some(RejectReason::Other), 30.0)
+            ],
+            "decisions from before the history are in it"
+        );
+        let stream = store.stream(1).unwrap().unwrap();
+        assert_eq!((stream.profile, stream.error_kind), (None, None));
+    }
+
+    #[test]
+    fn failures_keep_their_kind() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.add_stream(&twitch("1")).unwrap().stream.id;
+        store.ensure_jobs(id, &["video"]).unwrap();
+        let failure = Failure::from(&Error::ToolMissing(crate::Tool::YtDlp));
+        store.record_failure(id, "video", &failure).unwrap();
+        let stream = store.stream(id).unwrap().unwrap();
+        assert_eq!(stream.status, StreamStatus::Failed);
+        assert_eq!(stream.error_kind, Some(ErrorKind::ToolMissing));
+        assert_eq!(stream.error.as_deref(), Some(failure.message.as_str()));
+        let job = job(&store, id, "video");
+        assert_eq!(
+            (job.status, job.error_kind),
+            (JobStatus::Failed, Some(ErrorKind::ToolMissing))
+        );
+
+        store
+            .set_job_status(id, "video", JobStatus::Running, None)
+            .unwrap();
+        store
+            .set_stream_status(id, StreamStatus::Running, None)
+            .unwrap();
+        assert_eq!(super::tests::job(&store, id, "video").error_kind, None);
+        assert_eq!(store.stream(id).unwrap().unwrap().error_kind, None);
+        assert!(matches!(
+            store.record_failure(99, "video", &failure),
+            Err(Error::StreamNotFound(99))
+        ));
     }
 
     #[test]
@@ -970,11 +1133,9 @@ mod tests {
         ];
         store.sync_shorts(id, &first).unwrap();
         let ids: Vec<i64> = store.shorts(id).unwrap().iter().map(|s| s.id).collect();
+        store.approve(ids[0]).unwrap();
         store
-            .set_short_status(ids[0], ShortStatus::Approved, None)
-            .unwrap();
-        store
-            .set_short_status(ids[1], ShortStatus::Rejected, Some("needs the screen"))
+            .reject(ids[1], RejectReason::Other, Some("needs the screen"))
             .unwrap();
 
         let second = [
@@ -993,7 +1154,8 @@ mod tests {
                 added: 1,
                 updated: 1,
                 decided: 2,
-                removed: vec![4]
+                removed: vec![4],
+                stored: vec![ids[2], sync.stored[1]],
             }
         );
         let again = store.sync_shorts(id, &second).unwrap();
@@ -1016,6 +1178,8 @@ mod tests {
         );
         assert_eq!(shorts[0].id, ids[0]);
         assert_eq!(shorts[2].id, ids[2]);
-        assert_eq!(shorts[1].reject_reason.as_deref(), Some("needs the screen"));
+        assert_eq!(shorts[1].reject_reason, Some(RejectReason::Other));
+        assert_eq!(shorts[1].reject_note.as_deref(), Some("needs the screen"));
+        assert_eq!(sync.stored[1], shorts[3].id);
     }
 }

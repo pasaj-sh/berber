@@ -145,6 +145,10 @@ pub enum Error {
     InvalidEdit(String),
     #[error("#{stream_id} has no short {position}")]
     ShortNotFound { stream_id: i64, position: i64 },
+    #[error("there is no short with id {0}")]
+    NoSuchShort(i64),
+    #[error("a title cannot be empty")]
+    EmptyTitle,
     #[error(
         "short {position} of #{stream_id} is not rendered yet; run `berber render {stream_id} {position}`"
     )]
@@ -161,8 +165,245 @@ pub enum Error {
 }
 
 impl Error {
+    /// What went wrong, as a stable kind a UI can word in its own language.
+    pub fn kind(&self) -> ErrorKind {
+        use crate::llm::LlmError as L;
+        match self {
+            Self::NoHome => ErrorKind::NoHome,
+            Self::Io { .. } => ErrorKind::Io,
+            Self::Db(_) => ErrorKind::Database,
+            Self::DbTooNew { .. } => ErrorKind::DatabaseTooNew,
+            Self::ConfigParse { .. } | Self::ConfigWrite(_) | Self::ManifestParse { .. } => {
+                ErrorKind::ConfigInvalid
+            }
+            Self::UnknownSetting(_) => ErrorKind::UnknownSetting,
+            Self::InvalidSetting { .. } => ErrorKind::InvalidSetting,
+            Self::UnrecognizedSource(_) => ErrorKind::UnrecognizedSource,
+            Self::UnsupportedSource(_) => ErrorKind::UnsupportedSource,
+            Self::MissingFile(_) => ErrorKind::FileMissing,
+            Self::NotAFile(_) => ErrorKind::NotAFile,
+            Self::NonUtf8Path(_) => ErrorKind::PathNotUtf8,
+            Self::StreamNotFound(_) => ErrorKind::StreamNotFound,
+            Self::UnknownStage { .. } => ErrorKind::UnknownStage,
+            Self::StreamRunning(_) => ErrorKind::StreamRunning,
+            Self::UnsupportedPlatform { .. } => ErrorKind::PlatformUnsupported,
+            Self::FfmpegOnMacos => ErrorKind::FfmpegOnMacos,
+            Self::Http { .. } => ErrorKind::Network,
+            Self::Download { .. } => ErrorKind::DownloadFailed,
+            Self::AssetMissing { .. }
+            | Self::ChecksumMissing { .. }
+            | Self::ChecksumMismatch { .. }
+            | Self::Archive { .. } => ErrorKind::BadDownload,
+            Self::ToolMissing(_) => ErrorKind::ToolMissing,
+            Self::ToolFailed { .. } => ErrorKind::ToolFailed,
+            Self::ToolOutput { .. } => ErrorKind::ToolOutput,
+            Self::Cancelled => ErrorKind::Cancelled,
+            Self::VideoMissing(_) => ErrorKind::VideoMissing,
+            Self::NotEnoughSpace { .. } => ErrorKind::DiskFull,
+            Self::Chat(_) => ErrorKind::ChatUnavailable,
+            Self::ChatFile { .. } | Self::TranscriptFile { .. } | Self::EditFile { .. } => {
+                ErrorKind::CorruptFile
+            }
+            Self::ModelMissing(_) => ErrorKind::SpeechModelMissing,
+            Self::Whisper(_) => ErrorKind::Speech,
+            Self::AudioFormat { .. } => ErrorKind::AudioFormat,
+            Self::Faces(_) => ErrorKind::FaceDetection,
+            Self::EditTooNew { .. } => ErrorKind::EditTooNew,
+            Self::InvalidEdit(_) => ErrorKind::InvalidEdit,
+            Self::ShortNotFound { .. } | Self::NoSuchShort(_) => ErrorKind::ShortNotFound,
+            Self::EmptyTitle => ErrorKind::EmptyTitle,
+            Self::NotRendered { .. } => ErrorKind::NotRendered,
+            Self::Render(_) => ErrorKind::Render,
+            Self::NoEncoder(_) => ErrorKind::NoEncoder,
+            Self::Llm(err) => match err {
+                L::NoApiKey => ErrorKind::NoApiKey,
+                L::InvalidApiKey => ErrorKind::InvalidApiKey,
+                L::PermissionDenied(_) => ErrorKind::ApiPermission,
+                L::OutOfCredit(_) => ErrorKind::OutOfCredit,
+                L::RateLimited { .. } => ErrorKind::RateLimited,
+                L::Overloaded => ErrorKind::Overloaded,
+                L::Server { .. } => ErrorKind::LlmServer,
+                L::Refused { .. } => ErrorKind::Refused,
+                L::CutOff(_) => ErrorKind::AnswerCutOff,
+                L::TooLong => ErrorKind::RequestTooLong,
+                L::Network(_) => ErrorKind::LlmNetwork,
+                L::Timeout(_) => ErrorKind::LlmTimeout,
+                L::BadRequest(_) => ErrorKind::BadRequest,
+                L::ClaudeCodeMissing => ErrorKind::ClaudeCodeMissing,
+                L::ClaudeCodeLoggedOut => ErrorKind::ClaudeCodeLoggedOut,
+                L::UsageLimit(_) => ErrorKind::UsageLimit,
+                L::ClaudeCodeTools(_) => ErrorKind::ClaudeCodeTools,
+                L::ClaudeCode(_) => ErrorKind::ClaudeCodeFailed,
+                L::SchemaMismatch(_) => ErrorKind::BadAnswer,
+                L::Keyring(_) => ErrorKind::Keyring,
+            },
+        }
+    }
+
     pub(crate) fn io(path: impl Into<PathBuf>) -> impl FnOnce(std::io::Error) -> Self {
         let path = path.into();
         move |source| Self::Io { path, source }
+    }
+}
+
+text_enum! {
+    /// What went wrong, for a UI to word in the user's language. The names are stable: they
+    /// are stored with failed streams and jobs, so a kind is never renamed or reused.
+    pub enum ErrorKind {
+        /// No home directory to keep berber's files in; `BERBER_HOME` fixes it.
+        NoHome => "no_home",
+        /// Reading or writing a file failed.
+        Io => "io",
+        /// berber's database could not be read or written.
+        Database => "database",
+        /// The database was made by a newer berber.
+        DatabaseTooNew => "database_too_new",
+        /// The settings file, or the tools list, cannot be read.
+        ConfigInvalid => "config_invalid",
+        UnknownSetting => "unknown_setting",
+        /// A setting got a value it does not allow.
+        InvalidSetting => "invalid_setting",
+        /// What was added is neither a supported link nor a video file.
+        UnrecognizedSource => "unrecognized_source",
+        /// A link to a site berber cannot take streams from yet.
+        UnsupportedSource => "unsupported_source",
+        /// A file berber needs is not there, often because an earlier stage has not run.
+        FileMissing => "file_missing",
+        NotAFile => "not_a_file",
+        PathNotUtf8 => "path_not_utf8",
+        StreamNotFound => "stream_not_found",
+        UnknownStage => "unknown_stage",
+        /// The stream is being processed; wait or cancel first.
+        StreamRunning => "stream_running",
+        /// berber cannot download a tool for this system; the user installs it.
+        PlatformUnsupported => "platform_unsupported",
+        /// ffmpeg is missing on macOS, where berber does not download it.
+        FfmpegOnMacos => "ffmpeg_on_macos",
+        /// A website could not be reached.
+        Network => "network",
+        /// A download broke off.
+        DownloadFailed => "download_failed",
+        /// A download arrived incomplete or altered.
+        BadDownload => "bad_download",
+        /// ffmpeg, ffprobe or yt-dlp is not installed.
+        ToolMissing => "tool_missing",
+        /// ffmpeg, ffprobe or yt-dlp stopped with an error.
+        ToolFailed => "tool_failed",
+        ToolOutput => "tool_output",
+        /// The user stopped it.
+        Cancelled => "cancelled",
+        /// The local video file of a stream was moved or deleted.
+        VideoMissing => "video_missing",
+        /// Not enough free disk space to download the stream.
+        DiskFull => "disk_full",
+        /// The chat replay could not be fetched.
+        ChatUnavailable => "chat_unavailable",
+        /// A file berber wrote earlier cannot be read back.
+        CorruptFile => "corrupt_file",
+        /// The selected speech model is not downloaded.
+        SpeechModelMissing => "speech_model_missing",
+        /// Speech recognition failed.
+        Speech => "speech",
+        AudioFormat => "audio_format",
+        FaceDetection => "face_detection",
+        /// An edit file was written by a newer berber.
+        EditTooNew => "edit_too_new",
+        InvalidEdit => "invalid_edit",
+        ShortNotFound => "short_not_found",
+        EmptyTitle => "empty_title",
+        /// A short must be rendered before this.
+        NotRendered => "not_rendered",
+        Render => "render",
+        /// No video encoder works on this system.
+        NoEncoder => "no_encoder",
+        /// `llm = api_key` but there is no key.
+        NoApiKey => "no_api_key",
+        InvalidApiKey => "invalid_api_key",
+        ApiPermission => "api_permission",
+        /// The Anthropic account has no credit left.
+        OutOfCredit => "out_of_credit",
+        /// Too many requests; try again shortly.
+        RateLimited => "rate_limited",
+        /// Claude is overloaded; try again in a few minutes.
+        Overloaded => "overloaded",
+        LlmServer => "llm_server",
+        /// Claude declined to answer.
+        Refused => "refused",
+        AnswerCutOff => "answer_cut_off",
+        RequestTooLong => "request_too_long",
+        /// Claude could not be reached.
+        LlmNetwork => "llm_network",
+        LlmTimeout => "llm_timeout",
+        BadRequest => "bad_request",
+        ClaudeCodeMissing => "claude_code_missing",
+        /// Claude Code needs the user to log in.
+        ClaudeCodeLoggedOut => "claude_code_logged_out",
+        /// The Claude subscription's usage limit is reached.
+        UsageLimit => "usage_limit",
+        ClaudeCodeTools => "claude_code_tools",
+        ClaudeCodeFailed => "claude_code_failed",
+        /// Claude's answer had the wrong shape.
+        BadAnswer => "bad_answer",
+        /// The system keyring is not available.
+        Keyring => "keyring",
+    }
+}
+
+/// An error as a UI receives it: the kind to word it by, and berber's English message with
+/// the details (paths, tool output) to show under it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failure {
+    pub kind: ErrorKind,
+    pub message: String,
+}
+
+impl From<&Error> for Failure {
+    fn from(error: &Error) -> Self {
+        Self {
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::LlmError;
+
+    #[test]
+    fn errors_have_stable_kinds() {
+        let cases = [
+            (Error::StreamNotFound(3), "stream_not_found"),
+            (Error::ToolMissing(crate::Tool::YtDlp), "tool_missing"),
+            (Error::Cancelled, "cancelled"),
+            (Error::Llm(LlmError::UsageLimit("5h".into())), "usage_limit"),
+            (
+                Error::Llm(LlmError::ClaudeCodeLoggedOut),
+                "claude_code_logged_out",
+            ),
+            (Error::NoSuchShort(9), "short_not_found"),
+            (Error::EmptyTitle, "empty_title"),
+        ];
+        for (error, kind) in cases {
+            let failure = Failure::from(&error);
+            assert_eq!(failure.kind.as_str(), kind);
+            assert_eq!(ErrorKind::parse(kind), Some(failure.kind));
+            assert_eq!(failure.to_string(), error.to_string());
+        }
+        let mut names = ErrorKind::NAMES.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(
+            names.len(),
+            ErrorKind::NAMES.len(),
+            "no kind is named twice"
+        );
     }
 }

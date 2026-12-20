@@ -6,6 +6,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use berber_core::learn::{Learned, Lesson};
 use berber_core::llm::keys::{self, ApiKey, KeySource, OsKeyring, SecretStore};
 use berber_core::llm::{self, ApiProvider};
 use berber_core::moments;
@@ -13,7 +14,7 @@ use berber_core::paths::human_bytes;
 use berber_core::pipeline::{Cancel, Env, Event, Framing, Render, ask};
 use berber_core::render::{Rendered, export};
 use berber_core::settings::{Llm as LlmKind, WhisperModel};
-use berber_core::store::{JobStatus, Short, Stream, StreamStatus};
+use berber_core::store::{JobStatus, RejectReason, SharePlatform, Short, Stream, StreamStatus};
 use berber_core::tools::UpdateOutcome;
 use berber_core::{
     Error, Llm, Models, Paths, Pipeline, Settings, Source, Store, Tools, Worker, chat, models,
@@ -97,6 +98,75 @@ enum Command {
         /// Render even when nothing changed
         #[arg(long)]
         force: bool,
+    },
+    /// Approve shorts, so they are rendered and exported
+    Approve {
+        id: i64,
+        /// The shorts' numbers in the list
+        #[arg(value_name = "N", required = true)]
+        numbers: Vec<i64>,
+    },
+    /// Reject shorts, saying why so berber cuts the next ones better
+    Reject {
+        id: i64,
+        /// The shorts' numbers in the list
+        #[arg(value_name = "N", required = true)]
+        numbers: Vec<i64>,
+        /// too_long, boring, cut_badly (the start or end is cut off), personal, bad_av
+        /// (bad picture or sound) or other
+        #[arg(long, value_parser = parse_reason)]
+        reason: RejectReason,
+        /// Your own words; they reach Claude only with `learn_from_notes` on and at most 120
+        /// characters
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Take back an approval or a rejection
+    Pending {
+        id: i64,
+        /// The shorts' numbers in the list
+        #[arg(value_name = "N", required = true)]
+        numbers: Vec<i64>,
+    },
+    /// Change a short's title; Claude's stays kept
+    Title {
+        id: i64,
+        /// The short's number in the list
+        #[arg(value_name = "N")]
+        number: i64,
+        /// The new title; leave it out to put Claude's back
+        title: Option<String>,
+    },
+    /// Change a short's description; Claude's stays kept
+    Description {
+        id: i64,
+        /// The short's number in the list
+        #[arg(value_name = "N")]
+        number: i64,
+        /// The new description; leave it out to put Claude's back
+        description: Option<String>,
+    },
+    /// Mark shorts as posted
+    Shared {
+        id: i64,
+        /// The shorts' numbers in the list
+        #[arg(value_name = "N", required = true)]
+        numbers: Vec<i64>,
+        /// youtube, tiktok, instagram or other
+        #[arg(long, value_parser = parse_platform, default_value = "other")]
+        platform: SharePlatform,
+        /// Where it was posted
+        #[arg(long)]
+        url: Option<String>,
+        /// Take the mark off again
+        #[arg(long, conflicts_with_all = ["url"])]
+        undo: bool,
+    },
+    /// Show what berber learned from approved and rejected shorts
+    Learned {
+        /// Forget it; the decisions themselves stay in the history
+        #[arg(long)]
+        reset: bool,
     },
     /// Print the path of a short's edit file, writing it first if there is none
     Edit {
@@ -205,8 +275,10 @@ enum ToolsAction {
 enum ConfigAction {
     /// Print one setting
     Get { key: String },
-    /// Change one setting
+    /// Change one setting; an empty value puts the default back where it can
     Set { key: String, value: String },
+    /// Every setting with what it does and the values it takes
+    Describe,
 }
 
 fn main() -> ExitCode {
@@ -232,6 +304,60 @@ fn run(cli: Cli) -> Result<()> {
             None => list_shorts(&paths, id),
         },
         Command::Render { id, numbers, force } => render(&paths, id, numbers, force),
+        Command::Approve { id, numbers } => {
+            decide(&paths, id, &numbers, |store, short| store.approve(short))
+        }
+        Command::Reject {
+            id,
+            numbers,
+            reason,
+            note,
+        } => decide(&paths, id, &numbers, |store, short| {
+            store.reject(short, reason, note.as_deref())
+        }),
+        Command::Pending { id, numbers } => decide(&paths, id, &numbers, |store, short| {
+            store.reset_decision(short)
+        }),
+        Command::Title { id, number, title } => {
+            let store = open_store(&paths)?;
+            let short = store.short_at(id, number)?;
+            let short = store.set_title(short.id, title.as_deref())?;
+            outln!(
+                "{:>3}  {}",
+                short.position,
+                short.title.as_deref().unwrap_or("")
+            );
+            Ok(())
+        }
+        Command::Description {
+            id,
+            number,
+            description,
+        } => {
+            let store = open_store(&paths)?;
+            let short = store.short_at(id, number)?;
+            let short = store.set_description(short.id, description.as_deref())?;
+            outln!(
+                "{:>3}  {}",
+                short.position,
+                short.description.as_deref().unwrap_or("")
+            );
+            Ok(())
+        }
+        Command::Shared {
+            id,
+            numbers,
+            platform,
+            url,
+            undo,
+        } => decide(&paths, id, &numbers, |store, short| {
+            if undo {
+                store.unmark_shared(short)
+            } else {
+                store.mark_shared(short, platform, url.as_deref())
+            }
+        }),
+        Command::Learned { reset } => learned(&paths, reset),
         Command::Edit { id, number, reset } => edit(&paths, id, number, reset),
         Command::Export { id, numbers, to } => export(&paths, id, &numbers, to),
         Command::Transcript { id, from, limit } => print_transcript(&paths, id, from, limit),
@@ -425,7 +551,7 @@ struct EventPrinter {
 
 struct Printed {
     step: u32,
-    message: Option<String>,
+    message: Option<berber_core::Message>,
     at: Instant,
 }
 
@@ -462,6 +588,12 @@ impl EventPrinter {
                     None => outln!("#{stream_id} {stage} {percent:>3}%"),
                 }
             }
+            Event::ShortReady {
+                stream_id,
+                position,
+                ..
+            } => outln!("#{stream_id} short {position} ready"),
+            Event::RenderProgress { .. } => {}
             Event::StageFinished { stream_id, stage } => outln!("#{stream_id} {stage} done"),
             Event::StreamFinished { stream_id } => {
                 self.ended.insert(*stream_id, Ended::Done);
@@ -475,7 +607,8 @@ impl EventPrinter {
                     Some(stage) => outln!("#{stream_id} {stage} failed: {error}"),
                     None => outln!("#{stream_id} failed: {error}"),
                 }
-                self.ended.insert(*stream_id, Ended::Failed(error.clone()));
+                self.ended
+                    .insert(*stream_id, Ended::Failed(error.message.clone()));
             }
             Event::StreamCancelled { stream_id, stage } => {
                 match stage {
@@ -610,6 +743,107 @@ fn edit(paths: &Paths, id: i64, number: i64, reset: bool) -> Result<()> {
     Ok(())
 }
 
+/// Applies `change` to each numbered short of stream `id` and prints what it is now.
+fn decide(
+    paths: &Paths,
+    id: i64,
+    numbers: &[i64],
+    change: impl Fn(&Store, i64) -> berber_core::Result<Short>,
+) -> Result<()> {
+    let store = open_store(paths)?;
+    store.stream(id)?.ok_or(Error::StreamNotFound(id))?;
+    let shorts = numbers
+        .iter()
+        .map(|&number| store.short_at(id, number))
+        .collect::<berber_core::Result<Vec<Short>>>()?;
+    let censor = Settings::load(&paths.config_path())?.censor;
+    for short in shorts {
+        let short = change(&store, short.id)?;
+        outln!(
+            "{:>3}  {:<22}  {}",
+            short.position,
+            verdict(&short),
+            berber_core::censor::shown(short.title.as_deref().unwrap_or(""), censor)
+        );
+    }
+    Ok(())
+}
+
+/// `approved`, `rejected: too long`, `approved, on youtube`...
+fn verdict(short: &Short) -> String {
+    let mut text = match short.reject_reason {
+        Some(reason) => format!("{}: {}", short.status, reason.describe()),
+        None => short.status.to_string(),
+    };
+    if let Some(platform) = short.shared_on.filter(|_| short.shared) {
+        text.push_str(&format!(", on {platform}"));
+    }
+    text
+}
+
+fn learned(paths: &Paths, reset: bool) -> Result<()> {
+    let store = open_store(paths)?;
+    let settings = Settings::load(&paths.config_path())?;
+    let profile = settings.profile;
+    if reset {
+        let forgotten = store.forget_learning(profile)?;
+        outln!(
+            "forgot what was learned from {forgotten} decisions on {profile} shorts; \
+             the history of them stays"
+        );
+        return Ok(());
+    }
+    if !settings.learn {
+        outln!("learning is off; turn it on with `berber config set learn true`");
+        return Ok(());
+    }
+    for (i, learned) in Learned::all(&store, &settings)?.iter().enumerate() {
+        if i > 0 {
+            outln!();
+        }
+        let scope = match &learned.channel {
+            Some(channel) => format!("channel {channel}, from its own"),
+            None => format!("{profile} shorts, from"),
+        };
+        let rejected: usize = learned.rejected.values().sum();
+        outln!(
+            "{scope} {} decisions ({} approved, {rejected} rejected)",
+            learned.decided,
+            learned.approved
+        );
+        let lessons = learned.lessons();
+        if lessons.is_empty() {
+            outln!("  nothing learned yet");
+        }
+        for lesson in &lessons {
+            let mark = match lesson {
+                Lesson::NotLearned { .. } | Lesson::NotesLeftOut { .. } => '-',
+                _ => '+',
+            };
+            outln!("  {mark} {lesson}");
+        }
+        let guidance = learned.guidance();
+        if !guidance.is_empty() {
+            outln!();
+            outln!("added to the prompts that cut shorts:");
+            for line in guidance.lines() {
+                outln!("  | {line}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_reason(text: &str) -> Result<RejectReason, String> {
+    RejectReason::parse(text)
+        .ok_or_else(|| format!("expected one of: {}", RejectReason::NAMES.join(", ")))
+}
+
+fn parse_platform(text: &str) -> Result<SharePlatform, String> {
+    SharePlatform::parse(text)
+        .ok_or_else(|| format!("expected one of: {}", SharePlatform::NAMES.join(", ")))
+}
+
 fn export(paths: &Paths, id: i64, numbers: &[i64], to: Option<std::path::PathBuf>) -> Result<()> {
     let store = open_store(paths)?;
     let stream = store.stream(id)?.ok_or(Error::StreamNotFound(id))?;
@@ -700,6 +934,14 @@ fn list_shorts(paths: &Paths, id: i64) -> Result<()> {
             berber_core::censor::shown(title, censor)
         );
     }
+    let counts = open_store(paths)?.short_counts(id)?;
+    outln!(
+        "{} pending, {} approved, {} rejected, {} shared",
+        counts.pending,
+        counts.approved,
+        counts.rejected,
+        counts.shared
+    );
     Ok(())
 }
 
@@ -716,9 +958,18 @@ fn show_short(paths: &Paths, id: i64, number: i64) -> Result<()> {
         .score
         .map_or_else(|| "-".into(), |s| format!("{s:.0}/10"));
     outln!("  score     {score}");
-    match &short.reject_reason {
-        Some(reason) => outln!("  status    {} ({reason})", short.status),
-        None => outln!("  status    {}", short.status),
+    outln!("  status    {}", verdict(short));
+    if let Some(note) = &short.reject_note {
+        outln!("  note      {note}");
+    }
+    if let Some(url) = &short.shared_url {
+        outln!("  posted    {url}");
+    }
+    if let Some(original) = &short.original_title {
+        outln!(
+            "  claude's  {}",
+            berber_core::censor::shown(original, censor)
+        );
     }
     match (short.layout, &short.layout_why) {
         (Some(layout), Some(why)) => outln!("  layout    {layout} ({why})"),
@@ -884,8 +1135,29 @@ fn config(paths: &Paths, action: Option<ConfigAction>) -> Result<()> {
     let mut settings = Settings::load(&path)?;
     match action {
         None => {
-            for key in Settings::KEYS {
-                outln!("{key} = {}", settings.get(key)?);
+            for entry in settings.list() {
+                outln!("{} = {}", entry.meta.key, entry.value);
+            }
+        }
+        Some(ConfigAction::Describe) => {
+            let mut group = None;
+            for entry in settings.list() {
+                let meta = entry.meta;
+                if group != Some(meta.group) {
+                    if group.is_some() {
+                        outln!();
+                    }
+                    outln!("[{}]", meta.group);
+                    group = Some(meta.group);
+                }
+                outln!("{} = {}", meta.key, entry.value);
+                outln!("    {}", meta.description);
+                let default = if entry.default.is_empty() {
+                    "(none)"
+                } else {
+                    &entry.default
+                };
+                outln!("    takes {}; default {default}", meta.kind.allowed());
             }
         }
         Some(ConfigAction::Get { key }) => outln!("{}", settings.get(&key)?),

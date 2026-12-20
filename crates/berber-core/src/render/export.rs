@@ -205,7 +205,9 @@ mod tests {
             duration_s: None,
             status: StreamStatus::Done,
             error: None,
+            error_kind: None,
             created_at: String::new(),
+            profile: None,
         };
         let mut one = short(vec![(1.0, 2.0)]);
         one.title = Some("Siktir: olmadı".into());

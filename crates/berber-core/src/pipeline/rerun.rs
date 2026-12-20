@@ -137,9 +137,7 @@ mod tests {
         };
         store.sync_shorts(id, &[short(10.0), short(100.0)]).unwrap();
         let approved = store.shorts(id).unwrap()[0].id;
-        store
-            .set_short_status(approved, ShortStatus::Approved, None)
-            .unwrap();
+        store.approve(approved).unwrap();
 
         paths.stream_dir(id).unwrap();
         let files = [

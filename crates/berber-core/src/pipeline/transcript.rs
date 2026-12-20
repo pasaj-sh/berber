@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use super::{Cancel, Stage, StageContext, clock};
+use super::{Cancel, Stage, StageContext};
 use crate::models::{self, Models};
 use crate::settings::Profile;
 use crate::transcript::chunks::{self, Chunk};
@@ -12,7 +12,7 @@ use crate::transcript::parts::{Parts, Recipe};
 use crate::transcript::wav::{SAMPLE_RATE, Wav};
 use crate::transcript::windows::{self, WINDOW_S};
 use crate::transcript::{self, Meta, Segment, clean};
-use crate::{Error, Result};
+use crate::{Error, Message, Result};
 
 const CHUNK_S: f64 = 600.0;
 const OVERLAP_S: f64 = 10.0;
@@ -73,8 +73,11 @@ impl Stage for Transcript {
             ctx.check_cancelled()?;
             let until = chunks.get(i + 1).map_or(total, |next| next.start);
             if engine.is_none() {
-                let at = format!("{} of {}", clock(chunk.start), clock(total));
-                ctx.progress(chunk.start / total, Some(&at))?;
+                let at = Message::At {
+                    at_s: chunk.start,
+                    total_s: Some(total),
+                };
+                ctx.progress(chunk.start / total, Some(at))?;
                 engine = Some(Engine::load(Load {
                     model: &model_path,
                     vad_model: &vad_path,
@@ -121,27 +124,22 @@ impl Stage for Transcript {
         )?;
         parts.remove()?;
         let words: usize = segments.iter().map(|s| s.words.len()).sum();
-        ctx.progress(1.0, Some(&summary(words, &languages)))
+        ctx.progress(1.0, Some(summary(words, &languages)))
     }
 }
 
 /// `11071 words: tr 97%, en 3%`, leaving out languages under 1%.
-fn summary(words: usize, languages: &std::collections::BTreeMap<String, f64>) -> String {
+fn summary(words: usize, languages: &std::collections::BTreeMap<String, f64>) -> Message {
     let total: f64 = languages.values().sum();
-    let mut shares: Vec<(&String, f64)> = languages
+    let mut shares: Vec<(String, f64)> = languages
         .iter()
-        .map(|(lang, seconds)| (lang, seconds / total * 100.0))
+        .map(|(lang, seconds)| (lang.clone(), seconds / total * 100.0))
         .filter(|(_, share)| *share >= 1.0)
         .collect();
     shares.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let shares: Vec<String> = shares
-        .iter()
-        .map(|(lang, share)| format!("{lang} {share:.0}%"))
-        .collect();
-    if shares.is_empty() {
-        format!("{words} words")
-    } else {
-        format!("{words} words: {}", shares.join(", "))
+    Message::Transcribed {
+        words,
+        languages: shares,
     }
 }
 
@@ -176,8 +174,11 @@ fn transcribe_chunk(
             if reported.is_ok() {
                 let done = f64::from(permille.load(Ordering::Relaxed).clamp(0, 1000)) / 1000.0;
                 let at = job.chunk.start + done * (job.until - job.chunk.start);
-                let message = format!("{} of {}", clock(at), clock(job.total));
-                reported = ctx.progress(at / job.total, Some(&message));
+                let message = Message::At {
+                    at_s: at,
+                    total_s: Some(job.total),
+                };
+                reported = ctx.progress(at / job.total, Some(message));
             }
             thread::sleep(Duration::from_millis(200));
         }

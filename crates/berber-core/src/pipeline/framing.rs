@@ -10,7 +10,7 @@ use crate::framing::{
 };
 use crate::platform::require_file;
 use crate::render::graph::SourceInfo;
-use crate::{Error, Models, Result, Tool};
+use crate::{Error, Message, Models, Result, Tool};
 
 /// Finds where the camera and the screen are in the stream's video, once: `framing.json`.
 pub struct Framing;
@@ -46,8 +46,11 @@ impl Stage for Framing {
                 color,
                 gray,
             });
-            let message = format!("moment {} of {}", i + 1, times.len());
-            ctx.progress((i + 1) as f64 / (times.len() + 1) as f64, Some(&message))?;
+            let message = Message::FramingMoment {
+                done: i + 1,
+                total: times.len(),
+            };
+            ctx.progress((i + 1) as f64 / (times.len() + 1) as f64, Some(message))?;
         }
         let found = framing::detect(&samples, &mut faces, size, ctx.settings().profile)?;
         found.write(&target)?;

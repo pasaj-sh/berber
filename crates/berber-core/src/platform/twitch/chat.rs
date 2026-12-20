@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::chat::{ChatMessage, Emote};
-use crate::pipeline::{StageContext, clock};
+use crate::message::Message as Said;
+use crate::pipeline::StageContext;
 use crate::tools::download::USER_AGENT;
 use crate::{Error, Result};
 
@@ -27,9 +28,12 @@ pub(super) fn fetch(ctx: &mut StageContext, vod_id: &str) -> Result<Vec<ChatMess
     let client = Client::new(vod_id);
     let duration = ctx.stream().duration_s.filter(|d| *d > 0.0);
     paginate(duration, |offset, collected| {
-        let message = format!("{collected} messages, at {}", clock(offset));
+        let message = Said::FetchingChat {
+            messages: collected,
+            at_s: offset,
+        };
         let fraction = duration.map_or(0.0, |duration| offset / duration);
-        ctx.progress(fraction, Some(&message))?;
+        ctx.progress(fraction, Some(message))?;
         client.page(ctx, offset)
     })
 }

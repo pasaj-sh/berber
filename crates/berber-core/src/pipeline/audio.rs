@@ -2,9 +2,9 @@ use std::fs;
 use std::process::Command;
 use std::time::Instant;
 
-use super::{REPORT_EVERY, Stage, StageContext, clock};
+use super::{REPORT_EVERY, Stage, StageContext};
 use crate::platform::require_file;
-use crate::{Error, Result, Tool};
+use crate::{Error, Message, Result, Tool};
 
 const SAMPLE_RATE: u32 = 16_000;
 pub(crate) const AUDIO_BYTES_PER_SECOND: f64 = SAMPLE_RATE as f64 * 2.0;
@@ -43,11 +43,12 @@ impl Stage for Audio {
                 return Ok(());
             }
             reported = Some(Instant::now());
-            let (fraction, message) = match duration {
-                Some(total) => (done / total, format!("{} of {}", clock(done), clock(total))),
-                None => (0.0, clock(done)),
+            let fraction = duration.map_or(0.0, |total| done / total);
+            let message = Message::At {
+                at_s: done,
+                total_s: duration,
             };
-            ctx.progress(fraction, Some(&message))
+            ctx.progress(fraction, Some(message))
         });
         if let Err(err) = result {
             let _ = fs::remove_file(&partial);

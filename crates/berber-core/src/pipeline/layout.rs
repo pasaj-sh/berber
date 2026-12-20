@@ -13,7 +13,7 @@ use crate::profile::LAYOUT_INSTRUCTION;
 use crate::render::captions::Stitch;
 use crate::settings::{LlmModel, Profile};
 use crate::store::{Short, ShortStatus};
-use crate::{Error, Result, transcript};
+use crate::{Error, Message, Result, transcript};
 
 /// Where in the short the frames shown are taken.
 const FRAMES_AT: [f64; 3] = [0.15, 0.5, 0.85];
@@ -101,8 +101,7 @@ impl Stage for Layouts {
             for short in &shorts {
                 ctx.store().set_short_layout(short.id, only, None)?;
             }
-            let summary = format!("{only} is the only layout this stream allows");
-            return ctx.progress(1.0, Some(&summary));
+            return ctx.progress(1.0, Some(Message::OnlyLayout { layout: only }));
         }
         if shorts.is_empty() {
             return ctx.progress(1.0, None);
@@ -158,8 +157,11 @@ impl Stage for Layouts {
                     context: context(short, &words, &framing),
                     frames,
                 });
-                let message = format!("{} of {} shorts looked at", k + 1, todo.len());
-                ctx.progress(0.3 * (k + 1) as f64 / todo.len() as f64, Some(&message))?;
+                let message = Message::ShortsLookedAt {
+                    done: k + 1,
+                    total: todo.len(),
+                };
+                ctx.progress(0.3 * (k + 1) as f64 / todo.len() as f64, Some(message))?;
             }
             let llm = (self.connect)(&settings, model)?.with_cancel(ctx.cancel_flag());
             let fallback = framing.default_layout(settings.profile);
@@ -176,10 +178,13 @@ impl Stage for Layouts {
                     parts.save(&key(&part.ranges), &part)?;
                     found[index] = Some(part);
                     asked += 1;
-                    let message = format!("{asked} of {} shorts chosen", questions.len());
+                    let message = Message::LayoutsChosen {
+                        done: asked,
+                        total: questions.len(),
+                    };
                     ctx.progress(
                         0.3 + 0.7 * asked as f64 / questions.len() as f64,
-                        Some(&message),
+                        Some(message),
                     )
                 },
             )?;
@@ -199,9 +204,7 @@ impl Stage for Layouts {
             }
         }
         ask::record_usage(&paths.usage_path(id), self.name(), spend)?;
-        let counts: Vec<String> = counts.iter().map(|(l, n)| format!("{n} {l}")).collect();
-        let summary = format!("{}; {}", counts.join(", "), spend.summary());
-        ctx.progress(1.0, Some(&summary))
+        ctx.progress(1.0, Some(Message::LayoutsCounted { counts, spend }))
     }
 }
 

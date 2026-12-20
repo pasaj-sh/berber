@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use super::ask::{self, Connect, Spend};
 use super::{Stage, StageContext};
 use crate::chat::ChatMessage;
+use crate::learn::Learned;
 use crate::llm::{Effort, Llm, Request, Structured, schema_for};
 use crate::moments::cut::{self, Ranges};
 use crate::moments::parts::{self, Parts};
@@ -12,7 +13,7 @@ use crate::profile::{CHAT_INSTRUCTION, CHECK_INSTRUCTION, PICK_INSTRUCTION, Spec
 use crate::settings::{LlmEffort, LlmModel, Profile};
 use crate::signals::{self, Signals};
 use crate::store::NewShort;
-use crate::{Error, Result, chat, transcript};
+use crate::{Error, Message, Result, chat, transcript};
 
 /// The longest line the cutting pass reads; shorter than for finding, so cuts can be precise.
 const LINE_S: f64 = 8.0;
@@ -35,7 +36,8 @@ const CHAT_CLIP_WORDS: usize = 120;
 /// second look at whether the moment goes on, title, description and score; then picks the
 /// viewer message each short answers. Shorts scoring at least the threshold go to the store,
 /// best first, without repeats. Each cut is kept in `shorts.parts`, so a re-run pays only for
-/// what changed.
+/// what changed. What was learned from the user's decisions shapes the prompts, the longest a
+/// short may be, the score it needs and its padding.
 pub struct Shorts {
     connect: Connect,
 }
@@ -143,7 +145,7 @@ struct Recipe<'a> {
 
 /// What every cut needs to see.
 struct Material<'a> {
-    spec: &'static Spec,
+    spec: &'a Spec,
     words: &'a [Word],
     timeline: &'a Timeline<'a>,
     chat: &'a [ChatMessage],
@@ -158,7 +160,10 @@ impl Stage for Shorts {
         let id = ctx.stream().id;
         let settings = ctx.settings().clone();
         let paths = ctx.paths().clone();
-        let spec = settings.profile.spec();
+        let stream_end = ctx.stream().duration_s;
+        let learned = Learned::for_stream(ctx.store(), &settings, ctx.stream().channel.as_deref())?;
+        let spec = &learned.spec(settings.profile.spec());
+        let guidance = learned.guidance();
         let moments_path = paths.moments_path(id);
         if !moments_path.is_file() {
             return Err(Error::MissingFile(moments_path));
@@ -197,8 +202,8 @@ impl Stage for Shorts {
 
         let model = settings.llm_model;
         let chat_model = settings.llm_find_model;
-        let pick_system = spec.pick_system(&found.language);
-        let check_system = spec.check_system(&found.language);
+        let pick_system = with_guidance(spec.pick_system(&found.language), &guidance);
+        let check_system = with_guidance(spec.check_system(&found.language), &guidance);
         let chat_system = spec.chat_system(&found.language);
         let recipe = Recipe {
             profile: settings.profile,
@@ -231,9 +236,11 @@ impl Stage for Shorts {
             .collect();
         let steps = candidates.len().max(1) as f64;
         let mut finished = candidates.len() - todo.len();
-        let progress =
-            |finished: usize| format!("{finished} of {} candidates cut", candidates.len());
-        ctx.progress(0.9 * finished as f64 / steps, Some(&progress(finished)))?;
+        let progress = |done: usize| Message::CandidatesCut {
+            done,
+            total: candidates.len(),
+        };
+        ctx.progress(0.9 * finished as f64 / steps, Some(progress(finished)))?;
         if !todo.is_empty() {
             let llm = (self.connect)(&settings, model)?.with_cancel(ctx.cancel_flag());
             let systems = (pick_system.as_str(), check_system.as_str());
@@ -246,7 +253,7 @@ impl Stage for Shorts {
                     parts.save(&cut_key(candidates[index]), &cut)?;
                     cuts[index] = Some(cut);
                     finished += 1;
-                    ctx.progress(0.9 * finished as f64 / steps, Some(&progress(finished)))
+                    ctx.progress(0.9 * finished as f64 / steps, Some(progress(finished)))
                 },
             )?;
         }
@@ -257,7 +264,7 @@ impl Stage for Shorts {
             let Some(cut) = cut else { continue };
             spend.add(cut.spend);
             if let Some(short) = &cut.short
-                && short.score >= settings.min_score()
+                && short.score >= learned.min_score()
             {
                 good.push((f64::from(short.score) + candidate.rank(), short, cut));
             }
@@ -283,7 +290,7 @@ impl Stage for Shorts {
             .collect();
         let todo: Vec<usize> = (0..picked.len()).filter(|&i| chats[i].is_none()).collect();
         if !todo.is_empty() {
-            ctx.progress(0.9, Some("finding the chat messages shorts answer"))?;
+            ctx.progress(0.9, Some(Message::FindingChatMessages))?;
             let llm = (self.connect)(&settings, chat_model)?.with_cancel(ctx.cancel_flag());
             ask::in_parallel(
                 ctx,
@@ -310,7 +317,7 @@ impl Stage for Shorts {
                 chat.message
             });
             shorts.push(NewShort {
-                ranges: short.ranges.clone(),
+                ranges: learned.pad(&short.ranges, stream_end),
                 score: f64::from(short.score),
                 title: short.title.clone(),
                 description: short.description.clone(),
@@ -322,7 +329,14 @@ impl Stage for Shorts {
                 cost_usd: (cost.cost_usd > 0.0).then_some(cost.cost_usd),
             });
         }
+        ctx.store().set_stream_profile(id, settings.profile)?;
         let sync = ctx.store().sync_shorts(id, &shorts)?;
+        let stored = ctx.store().shorts(id)?;
+        for short_id in &sync.stored {
+            if let Some(short) = stored.iter().find(|s| s.id == *short_id) {
+                ctx.short_ready(short.id, short.position);
+            }
+        }
         for position in &sync.removed {
             let dir = paths.short_dir(id, *position);
             if dir.exists() {
@@ -330,17 +344,24 @@ impl Stage for Shorts {
             }
         }
         ask::record_usage(&paths.usage_path(id), self.name(), spend)?;
-        let summary = format!(
-            "{} shorts from {} candidates ({} new, {} updated, {} removed, {} kept as decided); {}",
-            shorts.len(),
-            candidates.len(),
-            sync.added,
-            sync.updated,
-            sync.removed.len(),
-            sync.decided,
-            spend.summary()
-        );
-        ctx.progress(1.0, Some(&summary))
+        let summary = Message::ShortsMade {
+            shorts: shorts.len(),
+            candidates: candidates.len(),
+            added: sync.added,
+            updated: sync.updated,
+            removed: sync.removed.len(),
+            decided: sync.decided,
+            spend,
+        };
+        ctx.progress(1.0, Some(summary))
+    }
+}
+
+fn with_guidance(system: String, guidance: &str) -> String {
+    if guidance.is_empty() {
+        system
+    } else {
+        format!("{system}\n\n{guidance}")
     }
 }
 
@@ -792,6 +813,10 @@ mod tests {
         }
 
         fn run(&self) -> Outcome {
+            self.run_with_events().0
+        }
+
+        fn run_with_events(&self) -> (Outcome, Vec<crate::pipeline::Event>) {
             let calls = self.calls.clone();
             let empty_finds = self.empty_finds.clone();
             let connect: Connect = Arc::new(move |_, model| {
@@ -812,9 +837,13 @@ mod tests {
                 tools: &self.tools,
                 settings: &self.settings,
             };
-            pipeline
-                .run_stream(env, self.id, &Cancel::default(), &mut |_| {})
-                .unwrap()
+            let mut events = Vec::new();
+            let outcome = pipeline
+                .run_stream(env, self.id, &Cancel::default(), &mut |event| {
+                    events.push(event)
+                })
+                .unwrap();
+            (outcome, events)
         }
 
         fn redo(&self, stages: &[&str]) {
@@ -888,10 +917,7 @@ mod tests {
         assert_eq!(usage["moments"].calls, 1);
         assert_eq!(usage["shorts"].calls, 5);
 
-        setup
-            .store
-            .set_short_status(short.id, ShortStatus::Approved, None)
-            .unwrap();
+        setup.store.approve(short.id).unwrap();
         setup.redo(&["moments", "shorts"]);
         assert_eq!(setup.run(), Outcome::Done);
         assert!(setup.kinds().is_empty(), "every answer is reused");
@@ -901,6 +927,125 @@ mod tests {
             (again[0].id, again[0].status),
             (short.id, ShortStatus::Approved)
         );
+    }
+
+    #[test]
+    fn stored_shorts_are_announced() {
+        let setup = Setup::new();
+        let (outcome, events) = setup.run_with_events();
+        assert_eq!(outcome, Outcome::Done);
+        let short = &setup.store.shorts(setup.id).unwrap()[0];
+        let ready: Vec<&crate::pipeline::Event> = events
+            .iter()
+            .filter(|e| matches!(e, crate::pipeline::Event::ShortReady { .. }))
+            .collect();
+        assert_eq!(
+            ready,
+            [&crate::pipeline::Event::ShortReady {
+                stream_id: setup.id,
+                short_id: short.id,
+                position: short.position,
+            }]
+        );
+        let at = |wanted: &crate::pipeline::Event| events.iter().position(|e| e == wanted);
+        let finished = at(&crate::pipeline::Event::StageFinished {
+            stream_id: setup.id,
+            stage: "shorts",
+        });
+        assert!(at(ready[0]) < finished);
+        assert_eq!(
+            setup.store.stream(setup.id).unwrap().unwrap().profile,
+            Some(Profile::Software)
+        );
+    }
+
+    /// Two shorts of another stream of the same profile, both rejected as too long.
+    fn reject_two_as_too_long(setup: &Setup) {
+        let other = setup
+            .store
+            .add_stream(&Source::Twitch { vod_id: "2".into() })
+            .unwrap()
+            .stream
+            .id;
+        let long = |start: f64| NewShort {
+            ranges: vec![(start, start + 60.0)],
+            score: 8.0,
+            title: "uzun bir kısa".into(),
+            description: String::new(),
+            why: String::new(),
+            chat_message: None,
+            model: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cost_usd: None,
+        };
+        setup
+            .store
+            .sync_shorts(other, &[long(0.0), long(100.0)])
+            .unwrap();
+        for short in setup.store.shorts(other).unwrap() {
+            setup
+                .store
+                .reject(short.id, crate::store::RejectReason::TooLong, None)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn learning_asks_again_only_when_the_lessons_change() {
+        let setup = Setup::new();
+        assert_eq!(setup.run(), Outcome::Done);
+        setup.kinds();
+        let short = setup.store.shorts(setup.id).unwrap().remove(0);
+
+        setup.store.approve(short.id).unwrap();
+        setup.store.reset_decision(short.id).unwrap();
+        setup.redo(&["shorts"]);
+        assert_eq!(setup.run(), Outcome::Done);
+        assert!(setup.kinds().is_empty(), "nothing learned, nothing asked");
+
+        reject_two_as_too_long(&setup);
+        setup.redo(&["shorts"]);
+        assert_eq!(setup.run(), Outcome::Done);
+        let kinds = setup.kinds();
+        assert!(kinds.contains(&(LlmModel::Opus5_5, "pick")), "{kinds:?}");
+
+        setup.redo(&["shorts"]);
+        assert_eq!(setup.run(), Outcome::Done);
+        assert!(
+            setup.kinds().is_empty(),
+            "the same lessons reuse the answers"
+        );
+    }
+
+    #[test]
+    fn the_learned_block_reaches_the_cutting_prompts() {
+        let mut setup = Setup::new();
+        reject_two_as_too_long(&setup);
+        assert_eq!(setup.run(), Outcome::Done);
+        let calls = setup.calls.lock().unwrap().clone();
+        let pick = calls.iter().find(|(_, kind, _)| *kind == "pick").unwrap();
+        assert!(
+            pick.2.contains("LEARNED FROM THE STREAMER'S DECISIONS")
+                && pick.2.contains("under 45 seconds"),
+            "{}",
+            pick.2
+        );
+        let find = calls.iter().find(|(_, kind, _)| *kind == "find").unwrap();
+        assert!(
+            !find.2.contains("LEARNED"),
+            "finding moments is not affected"
+        );
+        assert!(
+            setup.store.shorts(setup.id).unwrap().is_empty(),
+            "the 91 s cut is now too long"
+        );
+
+        setup.settings.learn = false;
+        setup.redo(&["shorts"]);
+        setup.kinds();
+        assert_eq!(setup.run(), Outcome::Done);
+        assert_eq!(setup.store.shorts(setup.id).unwrap().len(), 1);
     }
 
     #[test]
@@ -923,10 +1068,7 @@ mod tests {
             .sync_shorts(setup.id, &[old(200.0, "pending"), old(250.0, "approved")])
             .unwrap();
         let approved = setup.store.shorts(setup.id).unwrap()[1].id;
-        setup
-            .store
-            .set_short_status(approved, ShortStatus::Approved, None)
-            .unwrap();
+        setup.store.approve(approved).unwrap();
         for position in [1, 2] {
             let edit = setup.paths.edit_path(setup.id, position);
             std::fs::create_dir_all(edit.parent().unwrap()).unwrap();

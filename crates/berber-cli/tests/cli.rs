@@ -453,7 +453,7 @@ fn set_key_needs_a_key() {
 #[test]
 fn shorts_list_and_detail() {
     use berber_core::chat::ChatMessage;
-    use berber_core::store::{NewShort, ShortStatus};
+    use berber_core::store::{NewShort, RejectReason};
     use berber_core::transcript::{self, Segment, Word};
     use berber_core::{Paths, Source, Store};
 
@@ -513,7 +513,7 @@ fn shorts_list_and_detail() {
         .unwrap();
     let second = store.shorts(id).unwrap()[1].id;
     store
-        .set_short_status(second, ShortStatus::Rejected, Some("ekran lazım"))
+        .reject(second, RejectReason::Other, Some("ekran lazım"))
         .unwrap();
 
     let words = |start: f64, text: &str| -> Vec<Word> {
@@ -540,7 +540,11 @@ fn shorts_list_and_detail() {
 
     let list = stdout(home, &["shorts", "1"]);
     let lines: Vec<&str> = list.lines().collect();
-    assert_eq!(lines.len(), 3, "{list}");
+    assert_eq!(lines.len(), 4, "{list}");
+    assert_eq!(
+        lines[3], "1 pending, 0 approved, 1 rejected, 0 shared",
+        "{list}"
+    );
     assert!(
         lines[0].contains("SCORE") && lines[0].contains("TITLE"),
         "{list}"
@@ -589,7 +593,7 @@ fn shorts_list_and_detail() {
 
     let rejected = stdout(home, &["shorts", "1", "2"]);
     assert!(
-        rejected.contains("  status    rejected (ekran lazım)\n"),
+        rejected.contains("  status    rejected: something else\n  note      ekran lazım\n"),
         "{rejected}"
     );
 
@@ -689,4 +693,189 @@ fn rerun_resets_stages_and_what_they_kept() {
     );
     assert!(!dir.join("framing.json").exists());
     assert!(dir.join("source.mp4").exists());
+}
+
+#[test]
+fn decisions_and_what_is_learned_from_them() {
+    use berber_core::store::NewShort;
+    use berber_core::{Paths, Source, Store};
+
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let paths = Paths::portable(home);
+    let store = Store::open(&paths.db_path()).unwrap();
+    let id = store
+        .add_stream(&Source::Twitch {
+            vod_id: "1234567890".into(),
+        })
+        .unwrap()
+        .stream
+        .id;
+    let short = |start: f64, length: f64, title: &str| NewShort {
+        ranges: vec![(start, start + length)],
+        score: 8.0,
+        title: title.into(),
+        description: "Claude'un açıklaması".into(),
+        why: String::new(),
+        chat_message: None,
+        model: "claude-opus-5-5".into(),
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd: None,
+    };
+    store
+        .sync_shorts(
+            id,
+            &[
+                short(100.0, 60.0, "Derleyici neden yavaş"),
+                short(300.0, 150.0, "Uzun bir anlatım"),
+                short(600.0, 160.0, "Bitmeyen bir hikaye"),
+                short(900.0, 40.0, "Tatil planlarım"),
+            ],
+        )
+        .unwrap();
+    drop(store);
+
+    assert_eq!(
+        stdout(home, &["approve", "1", "1"]),
+        "  1  approved                Derleyici neden yavaş\n"
+    );
+    let out = stdout(home, &["reject", "1", "2", "3", "--reason", "too_long"]);
+    assert!(out.contains("  2  rejected: too long"), "{out}");
+    assert!(out.contains("  3  rejected: too long"), "{out}");
+    stdout(
+        home,
+        &[
+            "reject",
+            "1",
+            "4",
+            "--reason",
+            "personal",
+            "--note",
+            "özel hayat",
+        ],
+    );
+    let err = stderr_of_failure(home, &["reject", "1", "1", "--reason", "meh"]);
+    assert!(err.contains("too_long, boring, cut_badly"), "{err}");
+    let err = stderr_of_failure(home, &["approve", "1", "9"]);
+    assert!(err.contains("#1 has no short 9"), "{err}");
+
+    assert_eq!(
+        stdout(home, &["title", "1", "1", "Derleyiciler neden yavaş?"]),
+        "  1  Derleyiciler neden yavaş?\n"
+    );
+    let err = stderr_of_failure(home, &["title", "1", "1", " "]);
+    assert!(err.contains("a title cannot be empty"), "{err}");
+    let out = stdout(
+        home,
+        &[
+            "shared",
+            "1",
+            "1",
+            "--platform",
+            "youtube",
+            "--url",
+            "https://example.com/v/1",
+        ],
+    );
+    assert!(out.contains("approved, on youtube"), "{out}");
+    let detail = stdout(home, &["shorts", "1", "1"]);
+    assert!(
+        detail.starts_with("1  Derleyiciler neden yavaş?\n"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("  claude's  Derleyici neden yavaş\n"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("  posted    https://example.com/v/1\n"),
+        "{detail}"
+    );
+    let list = stdout(home, &["shorts", "1"]);
+    assert!(
+        list.ends_with("0 pending, 1 approved, 3 rejected, 1 shared\n"),
+        "{list}"
+    );
+
+    let learned = stdout(home, &["learned"]);
+    assert!(
+        learned.starts_with("software shorts, from 4 decisions (1 approved, 3 rejected)\n"),
+        "{learned}"
+    );
+    assert!(
+        learned
+            .contains("  + shorts at most 120 s instead of 180 s, from 2 rejected as too long\n"),
+        "{learned}"
+    );
+    assert!(
+        learned.contains("  + stay away from topics like tatil, planlarım"),
+        "{learned}"
+    );
+    assert!(
+        learned.contains("  - 1 rejection notes not passed on"),
+        "{learned}"
+    );
+    assert!(
+        learned.contains("  | - Keep every short under 120 seconds"),
+        "{learned}"
+    );
+    assert!(
+        !learned.contains("özel hayat"),
+        "notes stay local: {learned}"
+    );
+
+    stdout(home, &["config", "set", "learn_from_notes", "true"]);
+    let learned = stdout(home, &["learned"]);
+    assert!(learned.contains("  |   - \"özel hayat\""), "{learned}");
+
+    assert_eq!(
+        stdout(home, &["pending", "1", "2"]),
+        "  2  pending                 Uzun bir anlatım\n"
+    );
+    let learned = stdout(home, &["learned"]);
+    assert!(
+        learned.contains("nothing learned yet from 1 rejected as too long (needs 2)"),
+        "{learned}"
+    );
+
+    assert_eq!(
+        stdout(home, &["learned", "--reset"]),
+        "forgot what was learned from 7 decisions on software shorts; the history of them stays\n"
+    );
+    assert!(stdout(home, &["learned"]).contains("  nothing learned yet\n"));
+    stdout(home, &["config", "set", "learn", "false"]);
+    assert!(stdout(home, &["learned"]).starts_with("learning is off"));
+}
+
+#[test]
+fn config_describe_lists_every_setting() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let described = stdout(home, &["config", "describe"]);
+    let plain = stdout(home, &["config"]);
+    assert_eq!(
+        described
+            .lines()
+            .filter(|line| line.contains(" = "))
+            .count(),
+        plain.lines().count()
+    );
+    assert!(
+        described.starts_with("[general]\nlanguage = tr\n"),
+        "{described}"
+    );
+    assert!(
+        described.contains("min_score = 7\n    the score out of 10 a short needs"),
+        "{described}"
+    );
+    assert!(
+        described.contains("    takes 1 to 10; default 7\n"),
+        "{described}"
+    );
+    assert!(described.contains("[brand_kit]\n"), "{described}");
+    assert!(
+        plain.contains("learn = true\nlearn_from_notes = false\n"),
+        "{plain}"
+    );
 }

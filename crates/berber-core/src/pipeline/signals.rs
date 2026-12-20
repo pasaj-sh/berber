@@ -1,7 +1,7 @@
 use super::{Stage, StageContext};
 use crate::moments::{self, is_viewer_message};
 use crate::signals::{self, Signals as Measured};
-use crate::{Error, Result, chat, transcript};
+use crate::{Error, Message, Result, chat, transcript};
 
 /// Measures chat speed, loudness and speech density into `signals.json`. Local and quick.
 pub struct Signals;
@@ -32,19 +32,18 @@ impl Stage for Signals {
 
         let cancel = ctx.cancel_flag();
         let loudness = signals::loudness(&audio, &cancel, |done| {
-            let _ = ctx.progress(done * 0.95, Some("measuring loudness"));
+            let _ = ctx.progress(done * 0.95, Some(Message::MeasuringLoudness));
         })?;
         let duration = (loudness.len() as f64).max(ctx.stream().duration_s.unwrap_or(0.0));
         let measured = Measured::compute(duration, &viewers, loudness, &words);
         measured.write(&ctx.paths().signals_path(id))?;
 
         let silent: f64 = measured.silences.iter().map(|(a, b)| b - a).sum();
-        let summary = format!(
-            "{} chat bursts, {} loud stretches, {:.0} min without speech",
-            measured.bursts().len(),
-            measured.loud().len(),
-            silent / 60.0
-        );
-        ctx.progress(1.0, Some(&summary))
+        let summary = Message::SignalsMeasured {
+            chat_bursts: measured.bursts().len(),
+            loud_stretches: measured.loud().len(),
+            silent_s: silent,
+        };
+        ctx.progress(1.0, Some(summary))
     }
 }

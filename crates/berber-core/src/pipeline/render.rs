@@ -14,7 +14,7 @@ use crate::render::encoder::{self, Encoder};
 use crate::render::{self, Edit, Rendered, compose, edit, fonts, graph};
 use crate::store::{Short, ShortStatus};
 use crate::transcript::{self, Segment};
-use crate::{Error, Result, Tool};
+use crate::{Error, Message, Result, Tool};
 
 /// Where on the short the screen is looked at for activity...
 const ACTIVITY_AT: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
@@ -91,13 +91,19 @@ impl Stage for Render {
             let video = ctx.paths().short_video_path(id, short.position);
             let rendered = ctx.paths().rendered_path(id, short.position);
             if !self.force && !render::needs_render(&video, &rendered, &key) {
+                ctx.render_progress(short.id, 1.0);
                 ctx.progress((k + 1) as f64 / n, None)?;
                 continue;
             }
-            let label = format!("short {} of {}", k + 1, shorts.len());
+            let label = Message::RenderingShort {
+                number: k + 1,
+                total: shorts.len(),
+            };
             let started = Instant::now();
+            ctx.render_progress(short.id, 0.0);
             let encoder = make(ctx, &mut kit, &edit, short.position, |ctx, done| {
-                ctx.progress((k as f64 + done) / n, Some(&label))
+                ctx.render_progress(short.id, done.min(0.99));
+                ctx.progress((k as f64 + done) / n, Some(label.clone()))
             })?;
             let size = fs::metadata(&video).map_err(Error::io(&video))?.len();
             Rendered {
@@ -108,6 +114,7 @@ impl Stage for Render {
                 rendered_at: format!("{:.0}", jiff::Timestamp::now()),
             }
             .write(&rendered)?;
+            ctx.render_progress(short.id, 1.0);
         }
         ctx.progress(1.0, None)
     }
