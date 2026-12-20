@@ -122,6 +122,8 @@ pub enum Error {
         line: usize,
         source: serde_json::Error,
     },
+    #[error(transparent)]
+    Llm(#[from] crate::llm::LlmError),
     #[error("invalid tools manifest {path}: {source}")]
     ManifestParse {
         path: PathBuf,

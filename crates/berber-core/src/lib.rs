@@ -5,6 +5,7 @@ mod text_enum;
 
 pub mod chat;
 mod error;
+pub mod llm;
 pub mod models;
 pub mod paths;
 pub mod pipeline;
@@ -16,6 +17,7 @@ pub mod tools;
 pub mod transcript;
 
 pub use error::{Error, Result};
+pub use llm::Llm;
 pub use models::Models;
 pub use paths::Paths;
 pub use pipeline::{Pipeline, Worker};

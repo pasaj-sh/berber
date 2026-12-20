@@ -383,3 +383,57 @@ fn transcript_lines() {
     let err = stderr_of_failure(home, &["transcript", "1", "--from", "an hour"]);
     assert!(err.contains("not a time like 1:02:30"), "{err}");
 }
+
+#[test]
+fn llm_settings_are_validated() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let config = stdout(home, &["config"]);
+    assert!(config.contains("llm = claude_code\n"), "{config}");
+    assert!(config.contains("llm_model = claude-opus-5-5\n"), "{config}");
+    assert!(config.contains("llm_effort = auto\n"), "{config}");
+
+    assert_eq!(
+        stdout(home, &["config", "set", "llm_model", "claude-haiku-5-5"]),
+        "llm_model = claude-haiku-5-5\n"
+    );
+    let err = stderr_of_failure(home, &["config", "set", "llm_model", "claude-3-opus"]);
+    assert!(
+        err.contains("expected one of: claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5"),
+        "{err}"
+    );
+    let err = stderr_of_failure(home, &["config", "set", "llm_effort", "huge"]);
+    assert!(err.contains("invalid value `huge` for llm_effort"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn llm_test_without_claude_code_installed() {
+    let home = tempfile::tempdir().unwrap();
+    let output = berber(home.path())
+        .env("PATH", "")
+        .env("HOME", home.path())
+        .args(["llm", "test"])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("Claude Code (experimental)"), "{stdout}");
+    assert!(stderr.contains("Claude Code is not installed"), "{stderr}");
+}
+
+#[test]
+fn set_key_needs_a_key() {
+    let home = tempfile::tempdir().unwrap();
+    let output = berber(home.path())
+        .args(["auth", "set-key"])
+        .write_stdin("\n")
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no key given"), "{stderr}");
+}

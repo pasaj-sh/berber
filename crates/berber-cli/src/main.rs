@@ -6,12 +6,14 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use berber_core::llm::keys::{self, ApiKey, KeySource, OsKeyring, SecretStore};
+use berber_core::llm::{self, ApiProvider};
 use berber_core::pipeline::Event;
-use berber_core::settings::WhisperModel;
+use berber_core::settings::{Llm as LlmKind, WhisperModel};
 use berber_core::store::{JobStatus, Stream, StreamStatus};
 use berber_core::tools::UpdateOutcome;
 use berber_core::{
-    Error, Models, Paths, Pipeline, Settings, Source, Store, Tools, Worker, chat, models,
+    Error, Llm, Models, Paths, Pipeline, Settings, Source, Store, Tools, Worker, chat, models,
     transcript,
 };
 use clap::{Parser, Subcommand};
@@ -79,6 +81,32 @@ enum Command {
         #[command(subcommand)]
         action: Option<ModelsAction>,
     },
+    /// Manage the Anthropic API key used when `llm = api_key`
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
+    /// Talk to Claude through the configured provider
+    Llm {
+        #[command(subcommand)]
+        action: LlmAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthAction {
+    /// Store an API key in the system keyring; it is read from a hidden prompt or from stdin
+    SetKey,
+    /// Show where the key comes from, and check it with a call that costs nothing
+    Status,
+    /// Remove the stored key from the system keyring
+    Clear,
+}
+
+#[derive(Subcommand)]
+enum LlmAction {
+    /// Send one tiny paid request and show which model answered and what it cost in tokens
+    Test,
 }
 
 #[derive(Subcommand)]
@@ -143,6 +171,10 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Tools { action } => tools(&paths, action),
         Command::Models { action } => models(&paths, action),
+        Command::Auth { action } => auth(action),
+        Command::Llm {
+            action: LlmAction::Test,
+        } => llm_test(&paths),
     }
 }
 
@@ -590,6 +622,107 @@ fn print_models(models: &Models, selected: WhisperModel) {
     }
     println!("* selected; change with `berber config set whisper_model <name>`");
     println!("runs on: {}", transcript::backend());
+}
+
+fn auth(action: AuthAction) -> Result<()> {
+    let store = OsKeyring;
+    match action {
+        AuthAction::SetKey => {
+            let key = read_key()?;
+            let checked = ApiProvider::new(key.clone(), Default::default())?.verify_key();
+            if let Err(err @ Error::Llm(llm::LlmError::InvalidApiKey)) = checked {
+                return Err(err).context("the key was not saved");
+            }
+            store.set(&key)?;
+            match checked {
+                Ok(()) => println!("saved the key in the system keyring; it works"),
+                Err(err) => {
+                    println!("saved the key in the system keyring, but could not check it: {err}")
+                }
+            }
+        }
+        AuthAction::Status => {
+            let found = keys::resolve(&store, keys::env_key());
+            let found = match found {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    println!("no API key; set one with `berber auth set-key`");
+                    return Ok(());
+                }
+                Err(err) => {
+                    println!("no API key: {err}");
+                    println!("set {} or fix the keyring", keys::ENV_VAR);
+                    return Ok(());
+                }
+            };
+            let source = match found.source {
+                KeySource::Keyring => "system keyring".to_string(),
+                KeySource::Env => format!("environment variable {}", keys::ENV_VAR),
+            };
+            println!("key from {source}");
+            match ApiProvider::new(found.key, Default::default())?.verify_key() {
+                Ok(()) => println!("the key works"),
+                Err(err) => bail!(err),
+            }
+        }
+        AuthAction::Clear => {
+            if store.delete()? {
+                println!("removed the key from the system keyring");
+            } else {
+                println!("no key was stored in the system keyring");
+            }
+            if keys::env_key().is_some() {
+                println!("{} is still set in the environment", keys::ENV_VAR);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_key() -> Result<ApiKey> {
+    use std::io::IsTerminal;
+    let text = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password("Anthropic API key (input is hidden): ")?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        line
+    };
+    ApiKey::new(&text).context("no key given")
+}
+
+fn llm_test(paths: &Paths) -> Result<()> {
+    let settings = Settings::load(&paths.config_path())?;
+    let provider = match settings.llm {
+        LlmKind::ClaudeCode => "Claude Code (experimental)",
+        LlmKind::ApiKey => "Claude API",
+    };
+    println!("provider:  {provider}");
+    let llm = Llm::from_settings(&settings)?;
+    let answer = llm::check(&llm)?;
+    let model = if answer.fell_back() {
+        format!(
+            "{} (fell back from {})",
+            answer.model, answer.requested_model
+        )
+    } else {
+        answer.model.clone()
+    };
+    let usage = answer.usage;
+    println!("model:     {model}");
+    println!(
+        "tokens:    {} in, {} out, {} cache read, {} cache write",
+        usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.cache_write_tokens
+    );
+    if let Some(cost) = answer.cost_usd {
+        println!("cost:      ${cost:.4} (as reported by Claude Code)");
+    }
+    println!("duration:  {:.1}s", answer.duration.as_secs_f64());
+    println!(
+        "answer:    ok={} topic={:?}",
+        answer.value.ok, answer.value.topic
+    );
+    Ok(())
 }
 
 fn print_tools(tools: &Tools) {

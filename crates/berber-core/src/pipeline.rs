@@ -402,7 +402,7 @@ impl StageContext<'_> {
     }
 }
 
-const POLL: Duration = Duration::from_millis(50);
+pub(crate) const POLL: Duration = Duration::from_millis(50);
 
 /// How often stages pass on progress from tools that print a line per chunk.
 pub(crate) const REPORT_EVERY: Duration = Duration::from_millis(500);
@@ -418,16 +418,19 @@ fn spawn(command: &mut Command) -> Result<(Child, PathBuf)> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Own process group, so a terminal Ctrl-C reaches berber only and the
-    // child stops through cancellation rather than failing the stage first.
+    own_process_group(command);
+    let program = PathBuf::from(command.get_program());
+    let child = command.spawn().map_err(Error::io(&program))?;
+    Ok((child, program))
+}
+
+/// Own process group, so a terminal Ctrl-C reaches berber only and the child
+/// stops through cancellation rather than failing first.
+pub(crate) fn own_process_group(command: &mut Command) {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(command, 0x0000_0200);
-
-    let program = PathBuf::from(command.get_program());
-    let child = command.spawn().map_err(Error::io(&program))?;
-    Ok((child, program))
 }
 
 fn tool_failed(tool: Tool, status: ExitStatus, stderr: &[u8]) -> Error {
@@ -441,7 +444,7 @@ fn tool_failed(tool: Tool, status: ExitStatus, stderr: &[u8]) -> Error {
     Error::ToolFailed { tool, message }
 }
 
-fn collect(reader: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+pub(crate) fn collect(reader: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
     reader
         .and_then(|reader| reader.join().ok())
         .unwrap_or_default()
@@ -449,7 +452,7 @@ fn collect(reader: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
 
 /// Kills the whole process group: the yt-dlp release binary unpacks itself and runs
 /// as a child process, which would outlive a kill of the parent alone.
-fn kill(child: &mut Child) {
+pub(crate) fn kill(child: &mut Child) {
     #[cfg(unix)]
     if let Ok(pid) = i32::try_from(child.id()) {
         // SAFETY: kill(2) only takes integers; the child was started as the leader of group `pid`.
@@ -459,7 +462,7 @@ fn kill(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+pub(crate) fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
     thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = pipe.read_to_end(&mut buf);

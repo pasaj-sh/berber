@@ -45,6 +45,52 @@ text_enum! {
     }
 }
 
+text_enum! {
+    /// The Claude models berber offers; exact IDs from Anthropic's model list.
+    #[derive(Default)]
+    pub enum LlmModel {
+        #[default]
+        Opus5_5 => "claude-opus-5-5",
+        Sonnet5_5 => "claude-sonnet-5-5",
+        Haiku5_5 => "claude-haiku-5-5",
+    }
+}
+
+impl LlmModel {
+    /// Whether the API can retry a declined request on another model server-side.
+    pub fn has_fallbacks(self) -> bool {
+        matches!(self, Self::Opus5_5 | Self::Sonnet5_5)
+    }
+}
+
+text_enum! {
+    /// `auto` lets each step pick the effort it needs.
+    #[derive(Default)]
+    pub enum LlmEffort {
+        #[default]
+        Auto => "auto",
+        Low => "low",
+        Medium => "medium",
+        High => "high",
+        XHigh => "xhigh",
+        Max => "max",
+    }
+}
+
+impl LlmEffort {
+    pub fn effort(self) -> Option<crate::llm::Effort> {
+        use crate::llm::Effort;
+        Some(match self {
+            Self::Auto => return None,
+            Self::Low => Effort::Low,
+            Self::Medium => Effort::Medium,
+            Self::High => Effort::High,
+            Self::XHigh => Effort::XHigh,
+            Self::Max => Effort::Max,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -52,6 +98,8 @@ pub struct Settings {
     pub profile: Profile,
     pub whisper_model: WhisperModel,
     pub llm: Llm,
+    pub llm_model: LlmModel,
+    pub llm_effort: LlmEffort,
     /// The streamer's own names, projects and in-jokes, so speech recognition spells them right.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub vocabulary: Vec<String>,
@@ -65,6 +113,8 @@ impl Settings {
         "profile",
         "whisper_model",
         "llm",
+        "llm_model",
+        "llm_effort",
         "vocabulary",
         "output_dir",
     ];
@@ -106,6 +156,8 @@ impl Settings {
             "profile" => self.profile.to_string(),
             "whisper_model" => self.whisper_model.to_string(),
             "llm" => self.llm.to_string(),
+            "llm_model" => self.llm_model.to_string(),
+            "llm_effort" => self.llm_effort.to_string(),
             "vocabulary" => self.vocabulary.join(", "),
             "output_dir" => self.resolved_output_dir().display().to_string(),
             _ => return Err(Error::UnknownSetting(key.to_string())),
@@ -131,6 +183,13 @@ impl Settings {
                 )?
             }
             "llm" => self.llm = parse_value("llm", value, Llm::parse, Llm::NAMES)?,
+            "llm_model" => {
+                self.llm_model = parse_value("llm_model", value, LlmModel::parse, LlmModel::NAMES)?
+            }
+            "llm_effort" => {
+                self.llm_effort =
+                    parse_value("llm_effort", value, LlmEffort::parse, LlmEffort::NAMES)?
+            }
             "vocabulary" => {
                 self.vocabulary = value
                     .split(',')
@@ -175,6 +234,8 @@ mod tests {
         assert_eq!(settings.profile, Profile::Software);
         assert_eq!(settings.whisper_model, WhisperModel::Balanced);
         assert_eq!(settings.llm, Llm::ClaudeCode);
+        assert_eq!(settings.llm_model, LlmModel::Opus5_5);
+        assert_eq!(settings.llm_effort, LlmEffort::Auto);
         assert_eq!(settings.output_dir, None);
         assert!(settings.resolved_output_dir().ends_with("Berber"));
     }
@@ -188,6 +249,8 @@ mod tests {
         settings.set("profile", "just_chatting").unwrap();
         settings.set("whisper_model", "best").unwrap();
         settings.set("llm", "api_key").unwrap();
+        settings.set("llm_model", "claude-sonnet-5-5").unwrap();
+        settings.set("llm_effort", "high").unwrap();
         settings.set("output_dir", "/tmp/shorts").unwrap();
         settings
             .set("vocabulary", " somestreamer, projeadi ,, botadi ")
@@ -196,6 +259,7 @@ mod tests {
 
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("profile = \"just_chatting\""), "{text}");
+        assert!(text.contains("llm_model = \"claude-sonnet-5-5\""), "{text}");
         assert!(
             text.contains("vocabulary = [\"somestreamer\", \"projeadi\", \"botadi\"]"),
             "{text}"
@@ -204,7 +268,10 @@ mod tests {
         let loaded = Settings::load(&path).unwrap();
         assert_eq!(loaded, settings);
         assert_eq!(loaded.get("output_dir").unwrap(), "/tmp/shorts");
-        assert_eq!(loaded.get("vocabulary").unwrap(), "somestreamer, projeadi, botadi");
+        assert_eq!(
+            loaded.get("vocabulary").unwrap(),
+            "somestreamer, projeadi, botadi"
+        );
 
         let mut reset = loaded;
         reset.set("output_dir", "").unwrap();
@@ -256,5 +323,53 @@ mod tests {
             "invalid value `nope` for profile (expected one of: software, just_chatting, gaming, mixed)"
         );
         assert_eq!(settings.profile, Profile::Software);
+    }
+
+    #[test]
+    fn llm_model_accepts_only_known_ids() {
+        let mut settings = Settings::default();
+        for id in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+            settings.set("llm_model", id).unwrap();
+            assert_eq!(settings.get("llm_model").unwrap(), id);
+        }
+        for bad in [
+            "opus",
+            "claude-opus-5.5",
+            "claude-opus-5-5-20261201",
+            "gpt-5",
+            "",
+        ] {
+            let err = settings.set("llm_model", bad).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::InvalidSetting {
+                        key: "llm_model",
+                        ..
+                    }
+                ),
+                "{bad}: {err}"
+            );
+        }
+        assert_eq!(settings.llm_model, LlmModel::Haiku5_5);
+        assert!(!LlmModel::Haiku5_5.has_fallbacks());
+        assert!(LlmModel::Opus5_5.has_fallbacks());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "llm_model = \"claude-opus-4-1\"\n").unwrap();
+        assert!(matches!(
+            Settings::load(&path),
+            Err(Error::ConfigParse { .. })
+        ));
+
+        settings.set("llm_effort", "auto").unwrap();
+        assert_eq!(settings.llm_effort.effort(), None);
+        settings.set("llm_effort", "xhigh").unwrap();
+        assert_eq!(
+            settings.llm_effort.effort(),
+            Some(crate::llm::Effort::XHigh)
+        );
+        assert!(settings.set("llm_effort", "extreme").is_err());
     }
 }
