@@ -69,6 +69,7 @@ pub fn bind_keys(cx: &mut App) {
 pub enum EditorEvent {
     Back,
     Changed,
+    Redownload(i64),
 }
 
 /// Changes that undo together: typing in one caption is undone at once.
@@ -118,6 +119,8 @@ pub struct EditorScreen {
     target: Option<Target>,
     session: Option<Session>,
     missing: Option<String>,
+    /// The stream's video was deleted to free up space.
+    source_gone: bool,
     looks: Vec<(f64, Composition)>,
     tab: Tab,
     /// What the short's own frames were seen to show.
@@ -203,6 +206,7 @@ impl EditorScreen {
             looks: Vec::new(),
             tab: Tab::Captions,
             found: None,
+            source_gone: false,
             source_bounds: Rc::default(),
             applied: None,
             player,
@@ -243,6 +247,7 @@ impl EditorScreen {
         self.target = None;
         self.session = None;
         self.missing = None;
+        self.source_gone = false;
         self.looks.clear();
         self.found = None;
         self.applied = None;
@@ -272,12 +277,19 @@ impl EditorScreen {
                 return;
             }
         };
-        let source_duration = store
-            .stream(stream_id)
-            .ok()
-            .flatten()
-            .and_then(|s| s.duration_s);
+        let stream = store.stream(stream_id).ok().flatten();
         let paths = &self.data.paths;
+        if stream
+            .as_ref()
+            .is_some_and(|s| berber_core::remove::video_removed(paths, s))
+        {
+            self.source_gone = true;
+            self.target = Some(Target { stream_id, short });
+            self.sync_fields(window, cx);
+            cx.notify();
+            return;
+        }
+        let source_duration = stream.and_then(|s| s.duration_s);
         match Session::load(paths, stream_id, position, source_duration) {
             Ok(session) => {
                 let (width, height) = Framing::read(&paths.framing_path(stream_id))
@@ -1975,6 +1987,43 @@ impl Render for EditorScreen {
             .h_full()
             .flex()
             .flex_col();
+        if self.source_gone {
+            let stream_id = self.target.as_ref().map(|t| t.stream_id);
+            return root.child(self.header(cx)).child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.))
+                    .p(px(40.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_color(c(theme::AMBER))
+                            .child(i18n::t(K::SourceGone)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(c(theme::MUTED))
+                            .child(i18n::t(K::SourceGoneBody)),
+                    )
+                    .children(stream_id.map(|id| {
+                        Button::new(
+                            "editor-redownload",
+                            i18n::t(K::DownloadAgain),
+                            Kind::Primary,
+                        )
+                        .small()
+                        .on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(EditorEvent::Redownload(id))),
+                        )
+                    })),
+            );
+        }
         if let Some(message) = self.missing.clone() {
             return root.child(self.header(cx)).child(
                 div()

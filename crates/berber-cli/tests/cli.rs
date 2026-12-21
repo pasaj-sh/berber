@@ -87,6 +87,11 @@ fn add_list_config_remove() {
     let list = stdout(home, &["list"]);
     assert_eq!(list.lines().count(), 2, "{list}");
     assert!(!list.contains("twitch"), "{list}");
+
+    let err = stderr_of_failure(home, &["remove", "2", "--video"]);
+    assert!(err.contains("berber never deletes it"), "{err}");
+    assert_eq!(stdout(home, &["remove", "2"]), "removed #2\n");
+    assert!(video.is_file(), "the user's own video stays");
 }
 
 #[test]

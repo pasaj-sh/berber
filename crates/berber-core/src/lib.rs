@@ -16,6 +16,7 @@ pub mod paths;
 pub mod pipeline;
 pub mod platform;
 pub mod profile;
+pub mod remove;
 pub mod render;
 pub mod settings;
 pub mod signals;

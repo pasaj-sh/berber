@@ -4,6 +4,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 use super::{Cancel, Env, Event, Outcome, Pipeline};
+use crate::remove::{self, Removed};
 use crate::store::JobStatus;
 use crate::{Failure, Paths, Result, Settings, Store, Tools};
 
@@ -16,6 +17,7 @@ pub struct Worker {
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
+    idle: Condvar,
     events: Sender<Event>,
     paths: Paths,
     stages: Vec<&'static str>,
@@ -50,6 +52,7 @@ impl Worker {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             wake: Condvar::new(),
+            idle: Condvar::new(),
             events,
             paths: paths.clone(),
             stages: pipeline.stage_names(),
@@ -134,6 +137,12 @@ impl Worker {
         true
     }
 
+    pub fn remover(&self) -> Remover {
+        Remover {
+            shared: self.shared.clone(),
+        }
+    }
+
     /// Cancels the running stream, drops the queue and waits for the thread to finish.
     pub fn shutdown(mut self) {
         self.stop();
@@ -156,6 +165,42 @@ impl Worker {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.shared.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Removes streams the worker may be running or have queued, as [`remove::stream`] does.
+#[derive(Clone)]
+pub struct Remover {
+    shared: Arc<Shared>,
+}
+
+impl Remover {
+    /// Takes the stream off the queue, or cancels it and waits until it has stopped, then
+    /// removes it while the worker is kept from starting it again. Blocks until done.
+    pub fn remove_stream(&self, stream_id: i64) -> Result<Removed> {
+        let shared = &self.shared;
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let queued = match state.queue.iter().position(|&id| id == stream_id) {
+            Some(index) => state.queue.remove(index).is_some(),
+            None => false,
+        };
+        if let Some((id, cancel)) = &state.current
+            && *id == stream_id
+        {
+            cancel.cancel();
+        }
+        while matches!(&state.current, Some((id, _)) if *id == stream_id) {
+            state = shared.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.unrunnable.remove(&stream_id);
+        if queued {
+            let _ = shared.events.send(Event::StreamCancelled {
+                stream_id,
+                stage: None,
+            });
+        }
+        let store = Store::open(&shared.paths.db_path())?;
+        remove::stream(&store, &shared.paths, stream_id)
     }
 }
 
@@ -202,6 +247,7 @@ fn work(shared: &Shared, pipeline: &Pipeline, store: &Store, paths: &Paths, tool
         });
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         state.current = None;
+        shared.idle.notify_all();
         match run {
             Err(err) => {
                 state.unrunnable.insert(stream_id);
@@ -473,6 +519,90 @@ mod tests {
         assert_eq!(store.jobs(ids[1]).unwrap()[0].status, JobStatus::Cancelled);
         assert_eq!(store.jobs(ids[2]).unwrap()[0].status, JobStatus::Cancelled);
         assert!(store.waiting_streams().unwrap().is_empty());
+    }
+
+    #[test]
+    fn removing_a_running_stream_stops_it_first() {
+        let (_home, paths, ids) = setup(1);
+        let id = ids[0];
+        let store = Store::open(&paths.db_path()).unwrap();
+        std::fs::create_dir_all(paths.stream_dir_path(id)).unwrap();
+        std::fs::write(paths.transcript_path(id), "{}").unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = Pipeline::new(vec![fake("wait", &log, |ctx| {
+            while !ctx.cancelled() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(Duration::from_millis(50));
+            ctx.check_cancelled()
+        })]);
+        let (worker, events) = Worker::spawn(paths.clone(), pipeline).unwrap();
+        worker.enqueue(id);
+        assert!(matches!(next(&events), Event::StageStarted { .. }));
+        assert_eq!(
+            store.stream(id).unwrap().unwrap().status,
+            StreamStatus::Running
+        );
+
+        let remover = worker.remover();
+        let removing = thread::spawn(move || remover.remove_stream(id));
+        let removed = removing.join().unwrap().unwrap();
+        assert!(removed.freed > 0);
+        assert_eq!(
+            next(&events),
+            Event::StreamCancelled {
+                stream_id: id,
+                stage: Some("wait")
+            }
+        );
+        assert!(store.stream(id).unwrap().is_none());
+        assert!(store.jobs(id).unwrap().is_empty());
+        assert!(!paths.stream_dir_path(id).exists());
+
+        assert!(worker.enqueue(id));
+        assert!(matches!(next(&events), Event::StreamFailed { .. }));
+        worker.shutdown();
+        assert!(!paths.stream_dir_path(id).exists(), "not made again");
+    }
+
+    #[test]
+    fn removing_a_queued_stream_takes_it_off_the_queue() {
+        let (_home, paths, ids) = setup(2);
+        let [first, second] = ids[..] else { panic!() };
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate_rx);
+        let pipeline = Pipeline::new(vec![fake("a", &log, move |_| {
+            let _ = gate.lock().unwrap().recv();
+            Ok(())
+        })]);
+        let (worker, events) = Worker::spawn(paths.clone(), pipeline).unwrap();
+        worker.enqueue(first);
+        worker.enqueue(second);
+        assert!(matches!(
+            next(&events),
+            Event::StageStarted { stream_id, .. } if stream_id == first
+        ));
+
+        worker.remover().remove_stream(second).unwrap();
+        assert_eq!(
+            next(&events),
+            Event::StreamCancelled {
+                stream_id: second,
+                stage: None
+            }
+        );
+        drop(gate_tx);
+        while !next(&events).is_terminal() {}
+        assert!(events.recv_timeout(Duration::from_millis(300)).is_err());
+        worker.shutdown();
+        assert_eq!(*log.lock().unwrap(), ["a"], "the removed stream never ran");
+        let store = Store::open(&paths.db_path()).unwrap();
+        assert!(store.stream(second).unwrap().is_none());
+        assert_eq!(
+            store.stream(first).unwrap().unwrap().status,
+            StreamStatus::Done
+        );
     }
 
     #[test]

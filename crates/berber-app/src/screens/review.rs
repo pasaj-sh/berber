@@ -5,7 +5,10 @@ use std::rc::Rc;
 use berber_core::framing::{Framing, Layout};
 use berber_core::learn::{Learned, Lesson};
 use berber_core::pipeline::Event;
-use berber_core::store::{RejectReason, Short, ShortOrder, ShortQuery, ShortStatus, Stream};
+use berber_core::remove;
+use berber_core::store::{
+    RejectReason, Short, ShortOrder, ShortQuery, ShortStatus, Stream, StreamStatus,
+};
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding,
     Subscription, Window, actions, div, prelude::*, px,
@@ -13,9 +16,10 @@ use gpui::{
 
 use crate::components::button::{Button, Kind};
 use crate::components::chip::{Chip, Tone};
-use crate::components::label;
+use crate::components::dialog::{self, Dialog};
 use crate::components::list_row::{ListRow, Mark};
 use crate::components::text_field::{TextField, TextFieldEvent};
+use crate::components::{label, tooltip};
 use crate::data::{Data, Hub};
 use crate::format::clock;
 use crate::i18n::{self, K};
@@ -25,8 +29,24 @@ use crate::theme::{self, c};
 actions!(
     review,
     [
-        Previous, Next, TogglePlay, Back, Forward, Approve, Reject, Confirm, Cancel, Reason1,
-        Reason2, Reason3, Reason4, Reason5, Reason6, ToggleMute, Edit,
+        Previous,
+        Next,
+        TogglePlay,
+        Back,
+        Forward,
+        Approve,
+        Reject,
+        Confirm,
+        Cancel,
+        Reason1,
+        Reason2,
+        Reason3,
+        Reason4,
+        Reason5,
+        Reason6,
+        ToggleMute,
+        Edit,
+        DeleteShort,
     ]
 );
 
@@ -52,6 +72,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("6", Reason6, context),
         KeyBinding::new("m", ToggleMute, context),
         KeyBinding::new("e", Edit, context),
+        KeyBinding::new("delete", DeleteShort, context),
     ]);
 }
 
@@ -72,6 +93,7 @@ pub enum ReviewEvent {
         stream_id: i64,
         position: i64,
     },
+    Redownload(i64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,6 +137,9 @@ pub struct ReviewScreen {
     rejecting: Option<Option<RejectReason>>,
     note: Option<Note>,
     error: Option<String>,
+    deleting: Option<i64>,
+    /// The short is not rendered and the stream's video was deleted to free up space.
+    source_gone: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -206,6 +231,8 @@ impl ReviewScreen {
             rejecting: None,
             note: None,
             error: None,
+            deleting: None,
+            source_gone: false,
             _subscriptions: subscriptions,
         }
     }
@@ -242,6 +269,8 @@ impl ReviewScreen {
         self.player.update(cx, |player, cx| player.unload(cx));
         self.stream = stream_id.and_then(|id| store.stream(id).ok().flatten());
         self.selected = None;
+        self.deleting = None;
+        self.source_gone = false;
         self.filter = Filter::All;
         self.note = None;
         self.rejecting = None;
@@ -275,6 +304,22 @@ impl ReviewScreen {
             self.filter = Filter::All;
             self.select(short_id, cx);
         }
+    }
+
+    pub fn forget_stream(&mut self, stream_id: i64, cx: &mut Context<Self>) {
+        if self.stream_id() == Some(stream_id) {
+            self.player.update(cx, |player, cx| player.unload(cx));
+            self.stream = None;
+            self.shorts.clear();
+            self.selected = None;
+            self.deleting = None;
+            cx.notify();
+        }
+    }
+
+    pub fn show_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        cx.notify();
     }
 
     pub fn relabel(&mut self, cx: &mut Context<Self>) {
@@ -320,6 +365,7 @@ impl ReviewScreen {
         self.rejecting = None;
         self.error = None;
         self.reset_fields(cx);
+        self.source_gone = false;
         let Some(short) = self.current() else { return };
         let rendered = self
             .data
@@ -329,6 +375,12 @@ impl ReviewScreen {
             Media::Rendered(rendered)
         } else {
             match &self.stream {
+                Some(stream) if remove::video_removed(&self.data.paths, stream) => {
+                    self.source_gone = true;
+                    self.player.update(cx, |player, cx| player.unload(cx));
+                    cx.notify();
+                    return;
+                }
                 Some(stream) => Media::Source(self.data.paths.video_path(stream)),
                 None => return,
             }
@@ -433,7 +485,7 @@ impl ReviewScreen {
     }
 
     fn approve(&mut self, _: &Approve, _: &mut Window, cx: &mut Context<Self>) {
-        if self.rejecting.is_some() {
+        if self.rejecting.is_some() || self.deleting.is_some() {
             return;
         }
         let Some(id) = self.selected else { return };
@@ -450,7 +502,7 @@ impl ReviewScreen {
     }
 
     fn reject(&mut self, _: &Reject, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.is_none() {
+        if self.selected.is_none() || self.deleting.is_some() {
             return;
         }
         if self.rejecting.is_none() {
@@ -469,6 +521,9 @@ impl ReviewScreen {
     }
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deleting.is_some() {
+            return self.delete_short(cx);
+        }
         let Some(reason) = self.rejecting.flatten() else {
             return;
         };
@@ -502,6 +557,10 @@ impl ReviewScreen {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deleting.take().is_some() {
+            cx.notify();
+            return;
+        }
         if self.rejecting.take().is_some() {
             window.focus(&self.focus, cx);
             cx.notify();
@@ -509,7 +568,7 @@ impl ReviewScreen {
     }
 
     fn edit(&mut self, _: &Edit, _: &mut Window, cx: &mut Context<Self>) {
-        if self.rejecting.is_some() {
+        if self.rejecting.is_some() || self.deleting.is_some() || self.source_gone {
             return;
         }
         let Some(short) = self.current() else { return };
@@ -520,6 +579,102 @@ impl ReviewScreen {
             stream_id,
             position,
         });
+    }
+
+    fn ask_delete(&mut self, _: &DeleteShort, _: &mut Window, cx: &mut Context<Self>) {
+        if self.rejecting.is_some() || self.selected.is_none() {
+            return;
+        }
+        self.save_fields(cx);
+        self.deleting = self.selected;
+        cx.notify();
+    }
+
+    fn stream_running(&self) -> bool {
+        self.stream_id()
+            .and_then(|id| self.data.store.stream(id).ok().flatten())
+            .is_some_and(|s| s.status == StreamStatus::Running)
+    }
+
+    fn delete_short(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.deleting.take() else {
+            return;
+        };
+        let ids: Vec<i64> = self.visible().map(|s| s.id).collect();
+        let after = ids
+            .iter()
+            .position(|&i| i == id)
+            .and_then(|at| {
+                ids.get(at + 1)
+                    .or_else(|| at.checked_sub(1).and_then(|i| ids.get(i)))
+            })
+            .copied();
+        if self.selected == Some(id) {
+            self.player.update(cx, |player, cx| player.unload(cx));
+        }
+        match remove::short(&self.data.store, &self.data.paths, id) {
+            Ok(removed) => {
+                self.note = None;
+                self.error = removed
+                    .left
+                    .map(|left| i18n::left_behind(&left.display().to_string()));
+                self.reload(cx);
+                if self.selected == Some(id) {
+                    self.selected = None;
+                    match after {
+                        Some(next) => self.select(next, cx),
+                        None => self.reset_fields(cx),
+                    }
+                }
+                cx.emit(ReviewEvent::Changed);
+            }
+            Err(err) => {
+                self.error = Some(i18n::error(err.kind()).into());
+                if self.selected == Some(id) {
+                    self.selected = None;
+                    self.select(id, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn delete_dialog(&self, cx: &mut Context<Self>) -> Option<Dialog> {
+        let short = self.shorts.iter().find(|s| Some(s.id) == self.deleting)?;
+        let running = self.stream_running();
+        let close = |this: &mut Self, cx: &mut Context<Self>| {
+            this.deleting = None;
+            cx.notify();
+        };
+        let exported = short
+            .exported_to
+            .as_ref()
+            .map(|path| i18n::exported_copy_stays(&crate::format::short_path(path)));
+        Some(
+            Dialog::new("delete-short", i18n::delete_short_title(short.position))
+                .on_dismiss(cx.listener(move |this, _, _, cx| close(this, cx)))
+                .child(dialog::line(
+                    self.shown(short.title.as_deref().unwrap_or_default()),
+                    theme::TEXT,
+                ))
+                .child(dialog::line(i18n::t(K::DeleteShortBody), theme::BODY))
+                .children(exported.map(|text| dialog::line(text, theme::BODY)))
+                .child(dialog::line(i18n::t(K::DeleteNoUndo), theme::RED_SOFT))
+                .when(running, |d| {
+                    d.child(dialog::line(i18n::t(K::DeleteShortBusy), theme::AMBER))
+                })
+                .button(
+                    Button::new("delete-short-cancel", i18n::t(K::Cancel), Kind::Outline)
+                        .small()
+                        .on_click(cx.listener(move |this, _, _, cx| close(this, cx))),
+                )
+                .button(
+                    Button::new("delete-short-confirm", i18n::t(K::Delete), Kind::Danger)
+                        .small()
+                        .disabled(running)
+                        .on_click(cx.listener(|this, _, _, cx| this.delete_short(cx))),
+                ),
+        )
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
@@ -749,8 +904,52 @@ impl ReviewScreen {
                     )
                     .child(div().flex_none().child(position)),
             )
-            .child(self.player.clone())
-            .children(span.map(|(start, end)| {
+            .map(|center| {
+                if !self.source_gone {
+                    return center.child(self.player.clone());
+                }
+                let stream_id = self.stream_id();
+                center.child(
+                    div()
+                        .w_full()
+                        .max_w(px(560.))
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.))
+                        .p(px(24.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(c(theme::AMBER_LINE))
+                        .bg(c(theme::AMBER_BG))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(c(theme::AMBER))
+                                .text_center()
+                                .child(i18n::t(K::SourceGone)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(c(theme::BODY))
+                                .text_center()
+                                .child(i18n::t(K::SourceGoneBody)),
+                        )
+                        .children(stream_id.map(|id| {
+                            Button::new("redownload", i18n::t(K::DownloadAgain), Kind::Primary)
+                                .small()
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(ReviewEvent::Redownload(id))
+                                }))
+                        })),
+                )
+            })
+            .children(span.filter(|_| !self.source_gone).map(|(start, end)| {
                 div()
                     .w_full()
                     .max_w(px(560.))
@@ -1094,15 +1293,37 @@ impl ReviewScreen {
                             ),
                         ),
                 )
-                .when(decided, |d| {
-                    d.child(
-                        div().flex().justify_center().child(
-                            Button::new("undo", i18n::t(K::Undo), Kind::Link)
-                                .small()
-                                .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
+                .child(
+                    div()
+                        .flex()
+                        .justify_center()
+                        .gap(px(12.))
+                        .when(decided, |d| {
+                            d.child(
+                                Button::new("undo", i18n::t(K::Undo), Kind::Link)
+                                    .small()
+                                    .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("delete-short-tip")
+                                .tooltip(tooltip(i18n::t(K::DeleteShortKey)))
+                                .child(
+                                    Button::new(
+                                        "delete-short",
+                                        i18n::t(K::DeleteShort),
+                                        Kind::Link,
+                                    )
+                                    .small()
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.ask_delete(&DeleteShort, window, cx)
+                                        },
+                                    )),
+                                ),
                         ),
-                    )
-                })
+                )
             });
         div()
             .w(px(320.))
@@ -1175,6 +1396,7 @@ impl Render for ReviewScreen {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::edit))
+            .on_action(cx.listener(Self::ask_delete))
             .on_action(cx.listener(|this, _: &ToggleMute, _, cx| {
                 this.player.update(cx, |player, cx| player.toggle_mute(cx))
             }))
@@ -1212,8 +1434,10 @@ impl Render for ReviewScreen {
                     ),
             );
         }
+        let dialog = self.delete_dialog(cx);
         desk.child(self.list(cx))
             .child(self.center(cx))
             .child(self.details(cx))
+            .children(dialog)
     }
 }

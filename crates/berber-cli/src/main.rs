@@ -12,6 +12,7 @@ use berber_core::llm::{self, ApiProvider};
 use berber_core::moments;
 use berber_core::paths::human_bytes;
 use berber_core::pipeline::{Cancel, Env, Event, Framing, Render, ask};
+use berber_core::remove;
 use berber_core::render::{Rendered, export};
 use berber_core::settings::{Llm as LlmKind, WhisperModel};
 use berber_core::store::{JobStatus, RejectReason, SharePlatform, Short, Stream, StreamStatus};
@@ -207,8 +208,18 @@ enum Command {
         #[arg(long)]
         from: bool,
     },
-    /// Remove a stream and everything made from it
-    Remove { id: i64 },
+    /// Remove a stream and everything berber made from it, or only some of its shorts; a
+    /// local video you added and shorts exported to the output folder always stay
+    Remove {
+        id: i64,
+        /// The shorts' numbers in the list (default: the whole stream)
+        #[arg(value_name = "N")]
+        numbers: Vec<i64>,
+        /// Delete only the downloaded video of a finished stream, keeping its shorts and
+        /// transcript; `berber rerun <id> video` downloads it again
+        #[arg(long, conflicts_with = "numbers")]
+        video: bool,
+    },
     /// Show or change settings
     Config {
         #[command(subcommand)]
@@ -260,6 +271,11 @@ enum ModelsAction {
     Install {
         #[arg(value_parser = parse_model)]
         model: Option<WhisperModel>,
+    },
+    /// Delete a downloaded model: fast, balanced or best
+    Remove {
+        #[arg(value_parser = parse_model)]
+        model: WhisperModel,
     },
 }
 
@@ -372,15 +388,7 @@ fn run(cli: Cli) -> Result<()> {
             outln!("run it with `berber run {id}`");
             Ok(())
         }
-        Command::Remove { id } => {
-            open_store(&paths)?.remove_stream(id)?;
-            let dir = paths.stream_dir_path(id);
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir)?;
-            }
-            outln!("removed #{id}");
-            Ok(())
-        }
+        Command::Remove { id, numbers, video } => remove(&paths, id, &numbers, video),
         Command::Config { action } => config(&paths, action),
         Command::Paths => {
             outln!("data dir:    {}", paths.data_dir().display());
@@ -1230,8 +1238,55 @@ fn models(paths: &Paths, action: Option<ModelsAction>) -> Result<()> {
             }
             print_models(&models, selected);
         }
+        Some(ModelsAction::Remove { model }) => {
+            let freed = remove::model(&open_store(paths)?, &models, model)?;
+            if freed == 0 {
+                outln!("the {model} model is not downloaded");
+            } else {
+                outln!("removed the {model} model, freeing {}", human_bytes(freed));
+            }
+            print_models(&models, selected);
+        }
     }
     Ok(())
+}
+
+fn remove(paths: &Paths, id: i64, numbers: &[i64], video: bool) -> Result<()> {
+    let store = open_store(paths)?;
+    if video {
+        let freed = remove::source_video(&store, paths, id)?;
+        outln!("removed the video of #{id}, freeing {}", human_bytes(freed));
+        outln!("download it again with `berber rerun {id} video` and `berber run {id}`");
+        return Ok(());
+    }
+    if numbers.is_empty() {
+        let removed = remove::stream(&store, paths, id)?;
+        match removed.freed {
+            0 => outln!("removed #{id}"),
+            freed => outln!("removed #{id}, freeing {}", human_bytes(freed)),
+        }
+        print_left(&removed);
+        return Ok(());
+    }
+    let shorts = numbers
+        .iter()
+        .map(|&number| store.short_at(id, number))
+        .collect::<berber_core::Result<Vec<Short>>>()?;
+    for short in shorts {
+        let removed = remove::short(&store, paths, short.id)?;
+        outln!("removed short {} of #{id}", short.position);
+        print_left(&removed);
+    }
+    Ok(())
+}
+
+fn print_left(removed: &remove::Removed) {
+    if let Some(left) = &removed.left {
+        eprintln!(
+            "could not delete {}; berber tries again on the next removal",
+            left.display()
+        );
+    }
 }
 
 fn print_models(models: &Models, selected: WhisperModel) {

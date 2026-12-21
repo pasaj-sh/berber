@@ -399,6 +399,37 @@ keys! {
     OpenBrand => "Marka kitini aç", "Open the brand kit";
     SettingsSetupBody => "Dil, kanal tipi, model ve yapay zekâ adımlarını baştan geç.",
         "Walk through language, channel type, model and AI again.";
+
+    Delete => "Sil", "Delete";
+    Deleting => "Siliniyor…", "Deleting…";
+    StoppingAndDeleting => "Durduruluyor ve siliniyor…", "Stopping and deleting…";
+    Measuring => "Hesaplanıyor…", "Measuring…";
+    DeleteNoUndo => "Bu geri alınamaz.", "This cannot be undone.";
+    DeleteGoes => "Silinecekler", "What goes";
+    DeleteStays => "Kalanlar", "What stays";
+    ModelDeleteBusy => "İndirme ya da yazıya dökme sürerken silinemez.",
+        "Cannot be deleted while a model downloads or a transcription runs.";
+    ModelDeleteCurrent => "Bu, seçili model. Yeniden indirilene kadar yeni yayınlar yazıya dökme aşamasında durur; buradan İndir'e basman yeterli.",
+        "This is the selected model. Until it is downloaded again, new streams stop at the transcript stage; press Download here to get it back.";
+    StreamActions => "Sil ya da yer aç", "Delete or free up space";
+    DeleteTranscript => "Transkript ve Berber'in bu yayın için tuttuğu diğer dosyalar",
+        "The transcript and the other files Berber keeps for this stream";
+    DeleteStopsFirst => "Bu yayın şu an işleniyor; silinmeden önce durdurulur.",
+        "This stream is being processed; it is stopped before it is deleted.";
+    DeleteStream => "Yayını sil", "Delete the stream";
+    FreeUpNote => "Yalnızca videoyu silersen short'lar ve transkript kalır; render edilmemiş bir short'u önizlemek ya da düzenlemek için videoyu yeniden indirirsin.",
+        "If you only delete the video, the shorts and transcript stay; to preview or edit a short that is not rendered, you download the video again.";
+    VideoGone => "video silindi", "video deleted";
+    SourceGone => "Kaynak video yer açmak için silindi.", "The source video was deleted to free up space.";
+    SourceGoneBody => "Bu short'u önizlemek ya da düzenlemek için videoyu yeniden indir; short'lar ve kararların yerinde kalır.",
+        "Download it again to preview or edit this short; the shorts and your decisions stay as they are.";
+    DownloadAgain => "Videoyu yeniden indir", "Download the video again";
+    DeleteShort => "Short'u sil", "Delete the short";
+    DeleteShortKey => "Kısayol: Delete", "Shortcut: Delete";
+    DeleteShortBody => "Render edilen videosu, küçük resmi, düzenlemeleri ve kaydı silinir.",
+        "Its rendered video, thumbnail, edits and entry are deleted.";
+    DeleteShortBusy => "Yayın işlenirken short'ları silinemez.",
+        "A stream's shorts cannot be deleted while it is being processed.";
 }
 
 pub fn t(key: K) -> &'static str {
@@ -1044,6 +1075,134 @@ pub fn in_stream(from: f64, to: f64) -> String {
     )
 }
 
+pub fn model_delete_title(model: WhisperModel) -> String {
+    let name = whisper_model_name(model);
+    pick(
+        format!("{name} konuşma modeli silinsin mi?"),
+        format!("Delete the {name} speech model?"),
+    )
+}
+
+pub fn model_delete_frees(bytes: u64) -> String {
+    let size = berber_core::paths::human_bytes(bytes);
+    pick(
+        format!("{size} yer açılır. İstediğin zaman yeniden indirebilirsin."),
+        format!("Frees {size}. You can download it again any time."),
+    )
+}
+
+pub fn model_deleted(model: WhisperModel, bytes: u64) -> String {
+    let name = whisper_model_name(model);
+    let size = berber_core::paths::human_bytes(bytes);
+    pick(
+        format!("{name} modeli silindi; {size} yer açıldı."),
+        format!("Deleted the {name} model; freed {size}."),
+    )
+}
+
+pub fn delete_stream_title(title: &str) -> String {
+    pick(
+        format!("“{title}” silinsin mi?"),
+        format!("Delete “{title}”?"),
+    )
+}
+
+pub fn downloaded_video(bytes: u64) -> String {
+    let size = berber_core::paths::human_bytes(bytes);
+    pick(
+        format!("İndirilen video · {size}"),
+        format!("The downloaded video · {size}"),
+    )
+}
+
+pub fn delete_shorts_line(total: usize, approved: usize, exported: usize) -> String {
+    pick(
+        format!("{total} short ({approved} onaylı, {exported} dışa aktarılmış)"),
+        match total {
+            1 => format!("1 short ({approved} approved, {exported} exported)"),
+            n => format!("{n} shorts ({approved} approved, {exported} exported)"),
+        },
+    )
+}
+
+pub fn delete_frees(bytes: u64) -> String {
+    let size = berber_core::paths::human_bytes(bytes);
+    pick(
+        format!("Toplam {size} yer açılır."),
+        format!("Frees {size} in all."),
+    )
+}
+
+pub fn own_file_stays(path: &str) -> String {
+    pick(
+        format!("Senin video dosyan ({path}) olduğu yerde kalır."),
+        format!("Your video file ({path}) stays where it is."),
+    )
+}
+
+pub fn exports_stay(dir: &str) -> String {
+    pick(
+        format!(
+            "Dışa aktarılan videolar ve .txt dosyaları ({dir}) asla silinmez; yalnızca Berber'in kendi verileri silinir."
+        ),
+        format!(
+            "Exported videos and .txt files ({dir}) are never deleted; only Berber's own data goes."
+        ),
+    )
+}
+
+pub fn free_up(bytes: u64) -> String {
+    let size = berber_core::paths::human_bytes(bytes);
+    pick(
+        format!("Yalnızca videoyu sil ({size})"),
+        format!("Only delete the video ({size})"),
+    )
+}
+
+pub fn stream_deleted(id: i64, bytes: u64) -> String {
+    let size = berber_core::paths::human_bytes(bytes);
+    pick(
+        format!("#{id} silindi; {size} yer açıldı."),
+        format!("Deleted #{id}; freed {size}."),
+    )
+}
+
+pub fn video_deleted(id: i64, bytes: u64) -> String {
+    let size = berber_core::paths::human_bytes(bytes);
+    pick(
+        format!("#{id} videosu silindi; {size} yer açıldı."),
+        format!("Deleted the video of #{id}; freed {size}."),
+    )
+}
+
+pub fn left_behind(path: &str) -> String {
+    pick(
+        format!("Bazı dosyalar silinemedi ({path}); bir sonraki silmede yeniden denenir."),
+        format!("Some files could not be deleted ({path}); Berber tries again on the next delete."),
+    )
+}
+
+pub fn delete_short_title(number: i64) -> String {
+    pick(
+        format!("Short {number} silinsin mi?"),
+        format!("Delete short {number}?"),
+    )
+}
+
+pub fn exported_copy_stays(path: &str) -> String {
+    pick(
+        format!("Dışa aktarılan kopyası ({path}) silinmez."),
+        format!("Its exported copy ({path}) is not deleted."),
+    )
+}
+
+pub fn short_deleted(number: i64) -> String {
+    pick(
+        format!("Short {number} silindi."),
+        format!("Deleted short {number}."),
+    )
+}
+
 pub fn added(id: i64) -> String {
     pick(
         format!("#{id} eklendi ve sıraya alındı."),
@@ -1309,6 +1468,14 @@ pub fn error(kind: ErrorKind) -> &'static str {
         E::PathNotUtf8 => pick("Dosya yolu okunamıyor.", "The file path cannot be read."),
         E::StreamNotFound => pick("Yayın bulunamadı.", "The stream was not found."),
         E::UnknownStage => pick("Bilinmeyen bir aşama.", "Unknown stage."),
+        E::StreamNotDone => pick(
+            "Yayın henüz bitmedi; videosu hâlâ gerekli.",
+            "The stream is not done yet; its video is still needed.",
+        ),
+        E::OwnFile => pick(
+            "Bu senin dosyan; Berber onu asla silmez.",
+            "This is your own file; Berber never deletes it.",
+        ),
         E::StreamRunning => pick(
             "Bu yayın işleniyor; bitmesini bekle ya da durdur.",
             "This stream is being processed; wait for it or stop it.",
@@ -1354,8 +1521,12 @@ pub fn error(kind: ErrorKind) -> &'static str {
             "A file written earlier is corrupt.",
         ),
         E::SpeechModelMissing => pick(
-            "Konuşma modeli indirilmemiş.",
-            "The speech model is not downloaded.",
+            "Konuşma modeli indirilmemiş; Ayarlar'dan indirip yeniden dene.",
+            "The speech model is not downloaded; download it in Settings, then retry.",
+        ),
+        E::SpeechModelInUse => pick(
+            "Model şu an yazıya dökmede kullanılıyor; bitmesini bekle ya da durdur.",
+            "A transcription is using the model; wait for it or stop it.",
         ),
         E::Speech => pick(
             "Konuşma tanıma başarısız oldu.",

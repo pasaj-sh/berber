@@ -1,3 +1,12 @@
+/// `~/Videos/Berber` rather than the whole home path.
+pub fn short_path(path: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    match home.and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
 /// `1:02:05`, as stream times are shown.
 pub fn clock(at: f64) -> String {
     let total = at.max(0.0) as u64;

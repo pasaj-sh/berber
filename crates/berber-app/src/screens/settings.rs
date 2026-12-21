@@ -7,10 +7,10 @@ use std::rc::Rc;
 
 use berber_core::llm::ClaudeCodeProvider;
 use berber_core::llm::keys::{ApiKey, KeySource, OsKeyring};
-use berber_core::models;
-use berber_core::settings::{Group, Key, Kind as SettingKind, Llm, Meta};
+use berber_core::settings::{Group, Key, Kind as SettingKind, Llm, Meta, WhisperModel};
+use berber_core::{Models, models, remove};
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FontWeight, PathPromptOptions, SharedString,
+    AnyElement, App, Context, Entity, EventEmitter, FontWeight, PathPromptOptions, SharedString,
     Subscription, Window, div, prelude::*, px,
 };
 
@@ -19,6 +19,7 @@ use super::setup::WHISPER_MODELS;
 use crate::api_key::{self, KeyState};
 use crate::components::button::{Button, Kind};
 use crate::components::chip::{Chip, Tone};
+use crate::components::dialog::{self, Dialog};
 use crate::components::text_field::{TextField, TextFieldEvent};
 use crate::components::tooltip;
 use crate::data::Data;
@@ -66,6 +67,8 @@ pub struct SettingsScreen {
     claude_found: Option<bool>,
     stored_key: Option<KeySource>,
     key_state: KeyState,
+    deleting_model: Option<WhisperModel>,
+    model_notice: Option<(String, bool)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -131,6 +134,8 @@ impl SettingsScreen {
             claude_found: None,
             stored_key: None,
             key_state: KeyState::Idle,
+            deleting_model: None,
+            model_notice: None,
             _subscriptions: subscriptions,
         }
     }
@@ -138,6 +143,8 @@ impl SettingsScreen {
     pub fn open(&mut self, cx: &mut Context<Self>) {
         self.errors.clear();
         self.key_state = KeyState::Idle;
+        self.deleting_model = None;
+        self.model_notice = None;
         self.fill_fields(cx);
         self.downloads.update(cx, |d, _| d.rescan());
         self.look_for_claude(cx);
@@ -440,6 +447,7 @@ impl SettingsScreen {
             let d = self.downloads.read(cx);
             (WHISPER_MODELS.map(|m| d.installed(m)), d.model, d.fetching)
         };
+        let busy = self.model_busy(cx);
         let rows = WHISPER_MODELS
             .into_iter()
             .zip(installed)
@@ -498,10 +506,39 @@ impl SettingsScreen {
                     .child(
                         div()
                             .flex_none()
-                            .text_size(px(13.))
-                            .font_features(theme::tabular())
-                            .text_color(c(state.1))
-                            .child(state.0),
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_features(theme::tabular())
+                                    .text_color(c(state.1))
+                                    .child(state.0),
+                            )
+                            .when(installed, |d| {
+                                let delete = Button::new(
+                                    ("whisper-delete", model as u64),
+                                    i18n::t(K::Delete),
+                                    Kind::Link,
+                                )
+                                .small()
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.deleting_model = Some(model);
+                                    this.model_notice = None;
+                                    cx.notify();
+                                }));
+                                d.child(
+                                    div()
+                                        .id(("whisper-delete-tip", model as u64))
+                                        .when(busy, |d| {
+                                            d.tooltip(tooltip(i18n::t(K::ModelDeleteBusy)))
+                                        })
+                                        .child(delete),
+                                )
+                            }),
                     )
             });
         let missing = !installed[current as usize] && !fetch.running();
@@ -510,6 +547,12 @@ impl SettingsScreen {
             .flex_col()
             .gap(px(8.))
             .children(rows)
+            .children(self.model_notice.as_ref().map(|(text, error)| {
+                div()
+                    .text_size(px(13.))
+                    .text_color(c(if *error { theme::RED_SOFT } else { theme::BODY }))
+                    .child(text.clone())
+            }))
             .when(
                 fetch.running() || matches!(fetch, crate::downloads::Fetch::Failed(_)),
                 |d| d.child(div().mt(px(4.)).child(download_line(fetch))),
@@ -525,6 +568,66 @@ impl SettingsScreen {
                     ),
                 )
             })
+    }
+
+    /// A model is downloading or a transcription may be reading one.
+    fn model_busy(&self, cx: &App) -> bool {
+        self.downloads.read(cx).model.running()
+            || self.data.store.stage_running("transcript").unwrap_or(true)
+    }
+
+    fn delete_model(&mut self, model: WhisperModel, cx: &mut Context<Self>) {
+        self.deleting_model = None;
+        if self.model_busy(cx) {
+            self.model_notice = Some((i18n::t(K::ModelDeleteBusy).into(), true));
+            cx.notify();
+            return;
+        }
+        let removed = Models::new(&self.data.paths)
+            .and_then(|models| remove::model(&self.data.store, &models, model));
+        self.model_notice = Some(match removed {
+            Ok(freed) => (i18n::model_deleted(model, freed), false),
+            Err(err) => (i18n::error(err.kind()).into(), true),
+        });
+        self.downloads.update(cx, |d, _| d.rescan());
+        cx.notify();
+    }
+
+    fn model_dialog(&self, cx: &mut Context<Self>) -> Option<Dialog> {
+        let model = self.deleting_model?;
+        let current = model == self.data.settings().whisper_model;
+        let busy = self.model_busy(cx);
+        Some(
+            Dialog::new("delete-model", i18n::model_delete_title(model))
+                .on_dismiss(cx.listener(|this, _, _, cx| {
+                    this.deleting_model = None;
+                    cx.notify();
+                }))
+                .child(dialog::line(
+                    i18n::model_delete_frees(models::file(model).size),
+                    theme::BODY,
+                ))
+                .when(current, |d| {
+                    d.child(dialog::line(i18n::t(K::ModelDeleteCurrent), theme::AMBER))
+                })
+                .when(busy, |d| {
+                    d.child(dialog::line(i18n::t(K::ModelDeleteBusy), theme::RED_SOFT))
+                })
+                .button(
+                    Button::new("delete-model-cancel", i18n::t(K::Cancel), Kind::Outline)
+                        .small()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.deleting_model = None;
+                            cx.notify();
+                        })),
+                )
+                .button(
+                    Button::new("delete-model-confirm", i18n::t(K::Delete), Kind::Danger)
+                        .small()
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| this.delete_model(model, cx))),
+                ),
+        )
     }
 
     fn vocabulary(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -902,6 +1005,7 @@ fn card_note(text: impl Into<SharedString>) -> impl IntoElement {
 impl Render for SettingsScreen {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let cards: Vec<_> = groups().map(|g| self.group_card(g, cx)).collect();
+        let model_dialog = self.model_dialog(cx);
         div()
             .id("settings-main")
             .flex_1()
@@ -950,5 +1054,6 @@ impl Render for SettingsScreen {
                             ),
                     ),
             )
+            .children(model_dialog)
     }
 }

@@ -98,6 +98,13 @@ impl Data {
             .is_some_and(|worker| worker.cancel(stream_id))
     }
 
+    /// Downloads the video of a stream whose video was deleted to free up space, leaving the
+    /// rest of its work as it is. Returns whether the worker took it.
+    pub fn redownload(&self, stream_id: i64) -> berber_core::Result<bool> {
+        Pipeline::standard().reset(&self.store, &self.paths, stream_id, "video", false)?;
+        Ok(self.enqueue(stream_id))
+    }
+
     pub fn add_stream(&self, input: &str) -> berber_core::Result<Added> {
         let added = self.store.add_stream(&Source::parse(input)?)?;
         let id = added.stream.id;
@@ -220,6 +227,12 @@ impl Hub {
         }
         cx.emit(event);
         cx.notify();
+    }
+
+    pub fn forget(&mut self, stream_id: i64, cx: &mut Context<Self>) {
+        if self.live.remove(&stream_id).is_some() {
+            cx.notify();
+        }
     }
 
     /// Marks a stream as handed to the worker, before its first event.

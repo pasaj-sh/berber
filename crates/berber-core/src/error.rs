@@ -49,6 +49,10 @@ pub enum Error {
     UnknownStage { stage: String, known: String },
     #[error("#{0} is running; wait for it or cancel it first")]
     StreamRunning(i64),
+    #[error("#{0} is not done yet; its video is still needed")]
+    StreamNotDone(i64),
+    #[error("{0} is your own file; berber never deletes it")]
+    OwnFile(PathBuf),
     #[error(
         "berber cannot download {tool} for {os}/{arch}; install it yourself and make sure it is on PATH"
     )]
@@ -116,6 +120,8 @@ pub enum Error {
     },
     #[error("the {0} speech model is not installed; run `berber models install`")]
     ModelMissing(crate::settings::WhisperModel),
+    #[error("the {0} speech model is in use by a transcription; wait for it or cancel it first")]
+    ModelInUse(crate::settings::WhisperModel),
     #[error("speech recognition: {0}")]
     Whisper(String),
     #[error("{path}: {message}")]
@@ -186,6 +192,8 @@ impl Error {
             Self::StreamNotFound(_) => ErrorKind::StreamNotFound,
             Self::UnknownStage { .. } => ErrorKind::UnknownStage,
             Self::StreamRunning(_) => ErrorKind::StreamRunning,
+            Self::StreamNotDone(_) => ErrorKind::StreamNotDone,
+            Self::OwnFile(_) => ErrorKind::OwnFile,
             Self::UnsupportedPlatform { .. } => ErrorKind::PlatformUnsupported,
             Self::FfmpegOnMacos => ErrorKind::FfmpegOnMacos,
             Self::Http { .. } => ErrorKind::Network,
@@ -205,6 +213,7 @@ impl Error {
                 ErrorKind::CorruptFile
             }
             Self::ModelMissing(_) => ErrorKind::SpeechModelMissing,
+            Self::ModelInUse(_) => ErrorKind::SpeechModelInUse,
             Self::Whisper(_) => ErrorKind::Speech,
             Self::AudioFormat { .. } => ErrorKind::AudioFormat,
             Self::Faces(_) => ErrorKind::FaceDetection,
@@ -275,6 +284,10 @@ text_enum! {
         UnknownStage => "unknown_stage",
         /// The stream is being processed; wait or cancel first.
         StreamRunning => "stream_running",
+        /// The stream has stages left that need its video.
+        StreamNotDone => "stream_not_done",
+        /// A file the user added, which berber never deletes.
+        OwnFile => "own_file",
         /// berber cannot download a tool for this system; the user installs it.
         PlatformUnsupported => "platform_unsupported",
         /// ffmpeg is missing on macOS, where berber does not download it.
@@ -302,6 +315,8 @@ text_enum! {
         CorruptFile => "corrupt_file",
         /// The selected speech model is not downloaded.
         SpeechModelMissing => "speech_model_missing",
+        /// A transcription is using the speech model.
+        SpeechModelInUse => "speech_model_in_use",
         /// Speech recognition failed.
         Speech => "speech",
         AudioFormat => "audio_format",

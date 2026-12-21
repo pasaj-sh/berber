@@ -465,6 +465,26 @@ impl Store {
         }
     }
 
+    pub fn remove_short(&self, id: i64) -> Result<()> {
+        match self
+            .conn
+            .execute("DELETE FROM shorts WHERE id = ?1", [id])?
+        {
+            0 => Err(Error::NoSuchShort(id)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether any stream has `stage` running, in this berber or another one.
+    pub fn stage_running(&self, stage: &str) -> Result<bool> {
+        let running = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE stage = ?1 AND status = 'running')",
+            [stage],
+            |row| row.get(0),
+        )?;
+        Ok(running)
+    }
+
     pub fn set_stream_status(
         &self,
         id: i64,

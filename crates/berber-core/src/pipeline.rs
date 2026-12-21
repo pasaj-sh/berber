@@ -40,7 +40,7 @@ pub use shorts::Shorts;
 pub use signals::Signals;
 pub use transcript::Transcript;
 pub use video::Video;
-pub use worker::Worker;
+pub use worker::{Remover, Worker};
 
 pub trait Stage: Send + Sync {
     /// Stable id, stored in `jobs.stage`.

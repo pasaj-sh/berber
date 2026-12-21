@@ -22,6 +22,7 @@ use crate::theme::{self, c};
 /// The window: the sidebar and the screen picked in it.
 pub struct Berber {
     data: Rc<Data>,
+    hub: Entity<Hub>,
     screen: Screen,
     streams: Entity<StreamsScreen>,
     processing: Entity<ProcessingScreen>,
@@ -66,6 +67,12 @@ impl Berber {
                 StreamsEvent::OpenReview(id) => this.review(*id, window, cx),
                 StreamsEvent::OpenProcessing(id) => this.process(*id, window, cx),
                 StreamsEvent::Changed => this.count_pending(cx),
+                StreamsEvent::Removed(id) => {
+                    let id = *id;
+                    this.review
+                        .update(cx, |review, cx| review.forget_stream(id, cx));
+                    this.approved.update(cx, |approved, cx| approved.reload(cx));
+                }
             }),
             cx.subscribe_in(
                 &processing,
@@ -107,6 +114,7 @@ impl Berber {
                     stream_id,
                     position,
                 } => this.edit(*stream_id, *position, window, cx),
+                ReviewEvent::Redownload(id) => this.redownload(*id, window, cx),
             }),
             cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
                 EditorEvent::Back => {
@@ -114,6 +122,7 @@ impl Berber {
                     this.navigate(Screen::Review, window, cx);
                 }
                 EditorEvent::Changed => this.review.update(cx, |review, cx| review.reload(cx)),
+                EditorEvent::Redownload(id) => this.redownload(*id, window, cx),
             }),
             cx.subscribe_in(
                 &approved,
@@ -145,6 +154,7 @@ impl Berber {
         ];
         let mut berber = Self {
             data,
+            hub,
             screen: Screen::Streams,
             streams,
             processing,
@@ -205,6 +215,23 @@ impl Berber {
 
     pub fn show_framing(&mut self, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| editor.show_framing(cx));
+    }
+
+    /// Downloads again the video deleted from a finished stream, and shows it downloading.
+    fn redownload(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        match self.data.redownload(id) {
+            Ok(queued) => {
+                if queued {
+                    self.hub.update(cx, |hub, cx| hub.queued(id, cx));
+                }
+                self.process(id, window, cx);
+            }
+            Err(err) => {
+                let error = i18n::error(err.kind()).to_string();
+                self.review
+                    .update(cx, |review, cx| review.show_error(error, cx));
+            }
+        }
     }
 
     pub fn process(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {

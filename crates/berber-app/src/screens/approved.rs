@@ -21,10 +21,11 @@ use gpui::{
 
 use crate::components::button::{Button, Kind};
 use crate::components::chip::{Chip, Tone};
+use crate::components::dialog::{self, Dialog};
 use crate::components::text_field::{TextField, TextFieldEvent};
 use crate::components::{label, progress_bar, tooltip};
 use crate::data::{Data, Hub, render_short};
-use crate::format::seconds;
+use crate::format::{seconds, short_path};
 use crate::i18n::{self, K};
 use crate::player::{Media, Player};
 use crate::screens::heading;
@@ -124,6 +125,7 @@ pub struct ApprovedScreen {
     toast_task: Option<Task<()>>,
     error: Option<String>,
     scan: Option<Task<()>>,
+    deleting: Option<i64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -214,6 +216,7 @@ impl ApprovedScreen {
             toast_task: None,
             error: None,
             scan: None,
+            deleting: None,
             _subscriptions: subscriptions,
         }
     }
@@ -476,6 +479,83 @@ impl ApprovedScreen {
         cx.notify();
     }
 
+    fn busy(&self, id: i64) -> bool {
+        matches!(
+            self.jobs.get(&id),
+            Some(Job::Queued | Job::Rendering(_) | Job::Copying)
+        )
+    }
+
+    fn delete_short(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.deleting.take() else {
+            return;
+        };
+        if self.busy(id) {
+            cx.notify();
+            return;
+        }
+        let number = self.shorts.iter().find(|s| s.id == id).map(|s| s.position);
+        if self.selected == Some(id) {
+            self.player.update(cx, |player, cx| player.unload(cx));
+            self.selected = None;
+        }
+        match berber_core::remove::short(&self.data.store, &self.data.paths, id) {
+            Ok(removed) => {
+                self.jobs.remove(&id);
+                self.files.remove(&id);
+                self.reload(cx);
+                let text = match removed.left {
+                    Some(left) => i18n::left_behind(&left.display().to_string()),
+                    None => number.map(i18n::short_deleted).unwrap_or_default(),
+                };
+                self.show_toast(text, None, cx);
+                cx.emit(ApprovedEvent::Changed);
+            }
+            Err(err) => {
+                self.error = Some(i18n::error(err.kind()).into());
+                self.reload(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn delete_dialog(&self, cx: &mut Context<Self>) -> Option<Dialog> {
+        let short = self.shorts.iter().find(|s| Some(s.id) == self.deleting)?;
+        let busy = self.busy(short.id);
+        let exported = short
+            .exported_to
+            .as_ref()
+            .map(|path| i18n::exported_copy_stays(&short_path(path)));
+        Some(
+            Dialog::new("delete-approved", i18n::delete_short_title(short.position))
+                .on_dismiss(cx.listener(|this, _, _, cx| {
+                    this.deleting = None;
+                    cx.notify();
+                }))
+                .child(dialog::line(
+                    self.shown(short.title.as_deref().unwrap_or_default()),
+                    theme::TEXT,
+                ))
+                .child(dialog::line(i18n::t(K::DeleteShortBody), theme::BODY))
+                .children(exported.map(|text| dialog::line(text, theme::BODY)))
+                .child(dialog::line(i18n::t(K::DeleteNoUndo), theme::RED_SOFT))
+                .button(
+                    Button::new("delete-approved-cancel", i18n::t(K::Cancel), Kind::Outline)
+                        .small()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.deleting = None;
+                            cx.notify();
+                        })),
+                )
+                .button(
+                    Button::new("delete-approved-confirm", i18n::t(K::Delete), Kind::Danger)
+                        .small()
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.delete_short(cx))),
+                ),
+        )
+    }
+
     fn undo(&mut self, id: i64, cx: &mut Context<Self>) {
         self.toast = None;
         match self.data.store.approve(id) {
@@ -688,15 +768,6 @@ fn export_one(
         .map_err(failed)?
         .pop()
         .ok_or_else(|| i18n::t(K::ExportFailed).to_string())
-}
-
-/// `~/Videos/Berber` rather than the whole home path.
-fn short_path(path: &Path) -> String {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    match home.and_then(|home| path.strip_prefix(home).ok()) {
-        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
-        None => path.display().to_string(),
-    }
 }
 
 /// At most `max` characters, cut in the middle so both ends of a path stay readable.
@@ -1366,12 +1437,25 @@ impl ApprovedScreen {
                         ),
                 )
                 .child(
-                    div().flex().justify_center().child(
-                        Button::new("unapprove", i18n::t(K::Unapprove), Kind::Link)
-                            .small()
-                            .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.unapprove(cx))),
-                    ),
+                    div()
+                        .flex()
+                        .justify_center()
+                        .gap(px(12.))
+                        .child(
+                            Button::new("unapprove", i18n::t(K::Unapprove), Kind::Link)
+                                .small()
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.unapprove(cx))),
+                        )
+                        .child(
+                            Button::new("delete-approved", i18n::t(K::DeleteShort), Kind::Link)
+                                .small()
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.deleting = Some(id);
+                                    cx.notify();
+                                })),
+                        ),
                 ),
         )
     }
@@ -1468,6 +1552,7 @@ impl Render for ApprovedScreen {
         if self.shorts.is_empty() {
             return root.child(self.empty(cx)).children(toast);
         }
+        let dialog = self.delete_dialog(cx);
         root.child(
             div()
                 .flex_1()
@@ -1483,5 +1568,6 @@ impl Render for ApprovedScreen {
         )
         .child(self.details(cx))
         .children(toast)
+        .children(dialog)
     }
 }

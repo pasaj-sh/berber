@@ -1,5 +1,6 @@
 pub mod button;
 pub mod chip;
+pub mod dialog;
 pub mod frame;
 pub mod list_row;
 pub mod sidebar;
