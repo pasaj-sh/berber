@@ -992,11 +992,16 @@ impl ApprovedScreen {
                     .child(
                         div()
                             .id("export-folder")
+                            .group("export-folder")
                             .min_w_0()
                             .flex_1()
                             .flex()
                             .gap(px(6.))
                             .text_size(px(13.))
+                            .cursor_pointer()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
+                            )
                             .child(
                                 div()
                                     .flex_none()
@@ -1008,6 +1013,9 @@ impl ApprovedScreen {
                                     .min_w_0()
                                     .truncate()
                                     .text_color(c(theme::TEXT))
+                                    .group_hover("export-folder", |s| {
+                                        s.text_color(c(theme::PURPLE_LIGHT)).underline()
+                                    })
                                     .child(elided(&short_path(&dir), 44)),
                             )
                             .when(default_dir, |d| {
@@ -1271,25 +1279,43 @@ impl ApprovedScreen {
                         }))
                         .child(
                             div()
-                                .id("export-one-tip")
                                 .flex()
-                                .tooltip(tooltip(destination.display().to_string()))
+                                .items_center()
+                                .gap(px(10.))
                                 .child(
-                                    Button::new(
-                                        "export-one",
-                                        i18n::export_to(&elided(
-                                            &short_path(&self.export_dir()),
-                                            24,
-                                        )),
-                                        Kind::Primary,
-                                    )
-                                    .small()
-                                    .disabled(busy)
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.enqueue(vec![id], cx)
-                                        }),
-                                    ),
+                                    div()
+                                        .id("export-one-tip")
+                                        .flex()
+                                        .tooltip(tooltip(destination.display().to_string()))
+                                        .child(
+                                            Button::new(
+                                                "export-one",
+                                                i18n::export_to(&elided(
+                                                    &short_path(&self.export_dir()),
+                                                    24,
+                                                )),
+                                                Kind::Primary,
+                                            )
+                                            .small()
+                                            .disabled(busy)
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.enqueue(vec![id], cx)
+                                                }),
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("change-folder-link")
+                                        .text_size(px(12.))
+                                        .text_color(c(theme::PURPLE_SOFT))
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(c(theme::PURPLE_LIGHT)))
+                                        .child(i18n::t(K::Change))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.choose_folder(window, cx)
+                                        })),
                                 ),
                         ),
                 )
