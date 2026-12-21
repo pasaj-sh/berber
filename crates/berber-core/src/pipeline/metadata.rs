@@ -10,6 +10,7 @@ impl Stage for Metadata {
     }
 
     fn run(&self, ctx: &mut StageContext) -> Result<()> {
+        ctx.fetch_missing_tools()?;
         let info = platform::for_source(&ctx.stream().source).metadata(ctx)?;
         ctx.set_stream_info(info)
     }

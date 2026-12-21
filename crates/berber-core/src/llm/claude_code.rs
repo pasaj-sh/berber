@@ -94,12 +94,23 @@ fn find_program() -> Option<PathBuf> {
     } else {
         "claude"
     };
-    [
-        home.join(".local/bin").join(name),
-        home.join(".claude/local").join(name),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
+    let mut places = vec![home.join(".local/bin"), home.join(".claude/local")];
+    if cfg!(target_os = "macos") {
+        // An app opened from Finder does not get the shell's PATH.
+        places.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    }
+    places
+        .into_iter()
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+/// PATH with the folder `program` is in added at the end: one installed with npm runs `node`
+/// from there, which an app opened from Finder would not find.
+fn path_with(program: &Path) -> Option<std::ffi::OsString> {
+    let dir = program.parent().filter(|dir| dir.is_absolute())?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::env::split_paths(&path).chain([dir.to_path_buf()])).ok()
 }
 
 /// The one user message, as a line of Claude Code's stream-json input. Passing it on stdin keeps
@@ -166,6 +177,9 @@ impl Provider for ClaudeCodeProvider {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(path) = path_with(&self.program) {
+            command.env("PATH", path);
+        }
         pipeline::own_process_group(&mut command);
         let mut child = command.spawn().map_err(|err| match err.kind() {
             std::io::ErrorKind::NotFound => LlmError::ClaudeCodeMissing.into(),

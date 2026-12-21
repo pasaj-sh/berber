@@ -19,6 +19,8 @@ const YTDLP_SUMS: &str = "SHA2-256SUMS";
 const FFMPEG_RELEASE: &str =
     "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/tags/latest";
 const FFMPEG_SUMS: &str = "checksums.sha256";
+/// FFmpeg-Builds has none for macOS. These are signed, and have libass, which Homebrew's lack.
+const FFMPEG_MACOS: &str = "https://ffmpeg.martin-riedl.de/redirect/latest/macos";
 const MANIFEST: &str = "tools.toml";
 
 text_enum! {
@@ -105,10 +107,35 @@ pub fn ffmpeg_asset(platform: Platform) -> Result<FfmpegAsset> {
             ArchiveKind::TarXz,
         ),
         ("windows", "x86_64") => ("ffmpeg-master-latest-win64-lgpl.zip", ArchiveKind::Zip),
-        ("macos", _) => return Err(Error::FfmpegOnMacos),
         _ => return Err(platform.unsupported("ffmpeg")),
     };
     Ok(FfmpegAsset { name, kind })
+}
+
+/// Where macOS builds of `tool` redirect to the newest one, as a zip of that tool alone.
+fn ffmpeg_macos_url(tool: Tool, arch: &str) -> Result<String> {
+    let arch = match arch {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        _ => {
+            return Err(Platform {
+                os: "macos",
+                arch: std::env::consts::ARCH,
+            }
+            .unsupported("ffmpeg"));
+        }
+    };
+    Ok(format!("{FFMPEG_MACOS}/{arch}/release/{tool}.zip"))
+}
+
+/// An archive to download ffmpeg, ffprobe or both from.
+struct FfmpegBuild {
+    url: String,
+    asset: String,
+    sha256: String,
+    release: String,
+    kind: ArchiveKind,
+    tools: Vec<Tool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +172,7 @@ pub struct Tools {
     dir: PathBuf,
     search_path: Option<OsString>,
     platform: Platform,
+    self_install: bool,
 }
 
 impl Tools {
@@ -161,7 +189,19 @@ impl Tools {
             dir,
             search_path,
             platform,
+            self_install: false,
         }
+    }
+
+    /// Has the pipeline download missing tools itself instead of failing, for when there is
+    /// no one at a terminal to do it.
+    pub fn self_installing(mut self) -> Self {
+        self.self_install = true;
+        self
+    }
+
+    pub(crate) fn installs_itself(&self) -> bool {
+        self.self_install
     }
 
     pub fn dir(&self) -> &Path {
@@ -202,10 +242,19 @@ impl Tools {
             .collect()
     }
 
+    /// The tools berber has to download: ones that are nowhere, and an ffmpeg on PATH that
+    /// was built without what captions need.
     pub fn missing(&self) -> Vec<Tool> {
         Tool::ALL
             .into_iter()
-            .filter(|&tool| self.locate(tool).is_none())
+            .filter(|&tool| match self.locate(tool) {
+                None => true,
+                Some(Located {
+                    path,
+                    origin: Origin::System,
+                }) => tool == Tool::Ffmpeg && !draws_captions(&path),
+                Some(_) => false,
+            })
             .collect()
     }
 
@@ -221,11 +270,8 @@ impl Tools {
             .copied()
             .filter(|&tool| tool != Tool::YtDlp)
             .collect();
-        if !ffmpeg.is_empty() {
-            let asset = ffmpeg_asset(self.platform)?;
-            let release = client.release(FFMPEG_RELEASE)?;
-            let sha256 = client.checksum(&release, FFMPEG_SUMS, asset.name)?;
-            self.install_ffmpeg(&client, &release, asset, &sha256, &ffmpeg, progress)?;
+        for build in self.ffmpeg_builds(&client, &ffmpeg)? {
+            self.install_ffmpeg(&client, &build, progress)?;
         }
         Ok(())
     }
@@ -271,16 +317,14 @@ impl Tools {
             .map(|(tool, _)| *tool)
             .filter(|&tool| tool != Tool::YtDlp)
             .collect();
-        if !ffmpeg.is_empty() {
-            let asset = ffmpeg_asset(self.platform)?;
-            let release = client.release(FFMPEG_RELEASE)?;
-            let sha256 = client.checksum(&release, FFMPEG_SUMS, asset.name)?;
-            let changed = ffmpeg
+        for build in self.ffmpeg_builds(&client, &ffmpeg)? {
+            let changed = build
+                .tools
                 .iter()
-                .any(|&tool| manifest.get(tool).is_none_or(|e| e.sha256 != sha256));
+                .any(|&tool| manifest.get(tool).is_none_or(|e| e.sha256 != build.sha256));
             if changed {
-                self.install_ffmpeg(&client, &release, asset, &sha256, &ffmpeg, progress)?;
-                stale.extend(ffmpeg);
+                self.install_ffmpeg(&client, &build, progress)?;
+                stale.extend(build.tools);
             }
         }
 
@@ -326,32 +370,65 @@ impl Tools {
         self.record(Tool::YtDlp, &release.tag_name, asset, &sha256)
     }
 
+    /// What to download to get `tools`, which are ffmpeg, ffprobe or both.
+    fn ffmpeg_builds(&self, client: &Client, tools: &[Tool]) -> Result<Vec<FfmpegBuild>> {
+        if tools.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.platform.os == "macos" {
+            return tools
+                .iter()
+                .map(|&tool| {
+                    let url = client.resolve(&ffmpeg_macos_url(tool, self.platform.arch)?)?;
+                    let asset = format!("{tool}.zip");
+                    let release = url.rsplit('/').nth(1).unwrap_or_default().to_string();
+                    Ok(FfmpegBuild {
+                        sha256: client.checksum_at(&format!("{url}.sha256"), &asset)?,
+                        url,
+                        asset,
+                        release,
+                        kind: ArchiveKind::Zip,
+                        tools: vec![tool],
+                    })
+                })
+                .collect();
+        }
+        let asset = ffmpeg_asset(self.platform)?;
+        let release = client.release(FFMPEG_RELEASE)?;
+        Ok(vec![FfmpegBuild {
+            url: release.asset_url(asset.name)?.to_string(),
+            asset: asset.name.to_string(),
+            sha256: client.checksum(&release, FFMPEG_SUMS, asset.name)?,
+            release: release.published_at,
+            kind: asset.kind,
+            tools: tools.to_vec(),
+        }])
+    }
+
     fn install_ffmpeg(
         &self,
         client: &Client,
-        release: &Release,
-        asset: FfmpegAsset,
-        sha256: &str,
-        tools: &[Tool],
+        build: &FfmpegBuild,
         progress: &mut dyn Progress,
     ) -> Result<()> {
         let archive = client.download(
-            release.asset_url(asset.name)?,
-            asset.name,
+            &build.url,
+            &build.asset,
             &self.dir,
-            sha256,
+            &build.sha256,
             download::MAX_DOWNLOAD,
             progress,
         )?;
-        let wanted: Vec<String> = tools
+        let wanted: Vec<String> = build
+            .tools
             .iter()
             .map(|tool| tool.file_name(self.platform))
             .collect();
-        let extracted = download::extract(archive.path(), asset.kind, &wanted, &self.dir)?;
+        let extracted = download::extract(archive.path(), build.kind, &wanted, &self.dir)?;
         drop(archive);
-        for (tool, file) in tools.iter().zip(extracted) {
+        for (tool, file) in build.tools.iter().zip(extracted) {
             download::install_executable(file, &self.managed_path(*tool))?;
-            self.record(*tool, &release.published_at, asset.name, sha256)?;
+            self.record(*tool, &build.release, &build.asset, &build.sha256)?;
         }
         Ok(())
     }
@@ -379,6 +456,22 @@ pub fn no_window(command: &mut Command) -> &mut Command {
 
 #[cfg(windows)]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Whether an ffmpeg has the `ass` filter, which captions are drawn with; not every build does.
+fn draws_captions(ffmpeg: &Path) -> bool {
+    no_window(&mut Command::new(ffmpeg))
+        .args(["-hide_banner", "-filters"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|output| lists_ass_filter(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn lists_ass_filter(filters: &str) -> bool {
+    filters
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some("ass"))
+}
 
 pub fn version(tool: Tool, path: &Path) -> Option<String> {
     let output = no_window(&mut Command::new(path))
@@ -529,11 +622,14 @@ mod tests {
                 "{os}/{arch}"
             );
         }
-        for arch in ["x86_64", "aarch64"] {
-            let err = ffmpeg_asset(platform("macos", arch)).unwrap_err();
-            assert!(matches!(err, Error::FfmpegOnMacos));
-            assert!(err.to_string().contains("brew install ffmpeg"), "{err}");
-        }
+        assert_eq!(
+            ffmpeg_macos_url(Tool::Ffmpeg, "aarch64").unwrap(),
+            "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip"
+        );
+        assert_eq!(
+            ffmpeg_macos_url(Tool::Ffprobe, "x86_64").unwrap(),
+            "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip"
+        );
         for (os, arch) in [
             ("windows", "aarch64"),
             ("linux", "riscv64"),
@@ -544,6 +640,17 @@ mod tests {
                 Err(Error::UnsupportedPlatform { tool: "ffmpeg", .. })
             ));
         }
+    }
+
+    #[test]
+    fn finds_the_ass_filter() {
+        let with = " T.. asetrate          A->A       Change the sample rate\n \
+                    .. ass               V->V       Render ASS subtitles.\n";
+        assert!(lists_ass_filter(with));
+        assert!(!lists_ass_filter(
+            " ... asettb            A->A       Set timebase for the ass output link.\n"
+        ));
+        assert!(!lists_ass_filter(""));
     }
 
     #[test]
@@ -616,8 +723,13 @@ mod tests {
 
     #[cfg(unix)]
     fn fake_executable(path: &Path) {
+        fake_script(path, "");
+    }
+
+    #[cfg(unix)]
+    fn fake_script(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
-        fs::write(path, "#!/bin/sh\n").unwrap();
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -649,6 +761,15 @@ mod tests {
             })
         );
         assert_eq!(tools.locate(Tool::Ffprobe), None);
+        assert_eq!(
+            tools.missing(),
+            vec![Tool::Ffmpeg, Tool::Ffprobe],
+            "an ffmpeg that cannot draw captions does not count"
+        );
+        fake_script(
+            &system.join("ffmpeg"),
+            "echo ' .. ass               V->V       Render ASS subtitles.'",
+        );
         assert_eq!(tools.missing(), vec![Tool::Ffprobe]);
 
         let nowhere = Tools::with(root.path().join("empty"), None, LINUX_X64);

@@ -6,6 +6,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
+use ureq::ResponseExt;
 
 use crate::{Error, Result};
 
@@ -92,8 +93,18 @@ impl Client {
             .map_err(http_error(url))
     }
 
+    /// Where `url` ends up after its redirects. Asks with GET and leaves the body unread, as
+    /// not every site answers HEAD.
+    pub fn resolve(&self, url: &str) -> Result<String> {
+        Ok(self.get(url)?.get_uri().to_string())
+    }
+
     pub fn checksum(&self, release: &Release, list: &str, file: &str) -> Result<String> {
-        let url = release.asset_url(list)?;
+        self.checksum_at(release.asset_url(list)?, file)
+    }
+
+    /// The SHA-256 of `file` from the list at `url`.
+    pub fn checksum_at(&self, url: &str, file: &str) -> Result<String> {
         let sums = self
             .get(url)?
             .body_mut()
@@ -101,7 +112,7 @@ impl Client {
             .map_err(http_error(url))?;
         checksum_for(&sums, file).ok_or_else(|| Error::ChecksumMissing {
             file: file.to_string(),
-            list: list.to_string(),
+            list: url.rsplit('/').next().unwrap_or(url).to_string(),
         })
     }
 
@@ -190,7 +201,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Pulls `bin/<name>` for each of `names` out of the archive, in the same order, as temp files in `dir`.
+/// Pulls `bin/<name>`, or `<name>` at the top of the archive, for each of `names` out of the archive, in the same order, as temp files in `dir`.
 pub(crate) fn extract(
     archive: &Path,
     kind: ArchiveKind,
@@ -261,7 +272,10 @@ pub(crate) fn extract(
 fn bin_name(path: &Path) -> Option<&str> {
     let mut parts = path.components().rev();
     let name = parts.next()?.as_os_str().to_str()?;
-    (parts.next()?.as_os_str() == "bin").then_some(name)
+    parts
+        .next()
+        .is_none_or(|dir| dir.as_os_str() == "bin")
+        .then_some(name)
 }
 
 fn display_name(path: &Path) -> String {
@@ -490,6 +504,19 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read_to_string(files[0].path()).unwrap(), "ffprobe");
         assert_eq!(std::fs::read_to_string(files[1].path()).unwrap(), "ffmpeg");
+    }
+
+    #[test]
+    fn extracts_a_tool_at_the_top_of_a_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("ffmpeg.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file("ffmpeg", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"ffmpeg").unwrap();
+        zip.finish().unwrap();
+        let files = extract(&archive, ArchiveKind::Zip, &names(&["ffmpeg"]), dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(files[0].path()).unwrap(), "ffmpeg");
     }
 
     #[test]

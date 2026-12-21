@@ -350,6 +350,26 @@ impl StageContext<'_> {
             .ok_or(Error::ToolMissing(tool))
     }
 
+    /// Downloads missing tools, when they are set up to install themselves.
+    pub fn fetch_missing_tools(&mut self) -> Result<()> {
+        let tools = self.env.tools;
+        if !tools.installs_itself() {
+            return Ok(());
+        }
+        self.check_cancelled()?;
+        tools.install_missing(&mut |_: &str, done: u64, total: Option<u64>| {
+            let message = Message::Downloading {
+                done: Some(done),
+                total,
+                total_is_estimate: false,
+                bytes_per_s: None,
+                left_s: None,
+            };
+            let _ = self.progress(0.0, Some(message));
+        })?;
+        self.check_cancelled()
+    }
+
     pub fn set_stream_info(&mut self, info: StreamInfo) -> Result<()> {
         self.env.store.set_stream_info(self.stream.id, &info)?;
         self.stream.title = info.title;

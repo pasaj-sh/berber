@@ -61,11 +61,6 @@ pub enum Error {
         os: &'static str,
         arch: &'static str,
     },
-    #[error(
-        "ffmpeg is not installed and berber does not download it on macOS; \
-         install it with `brew install ffmpeg`"
-    )]
-    FfmpegOnMacos,
     #[error("{url}: {source}")]
     Http {
         url: String,
@@ -195,7 +190,6 @@ impl Error {
             Self::StreamNotDone(_) => ErrorKind::StreamNotDone,
             Self::OwnFile(_) => ErrorKind::OwnFile,
             Self::UnsupportedPlatform { .. } => ErrorKind::PlatformUnsupported,
-            Self::FfmpegOnMacos => ErrorKind::FfmpegOnMacos,
             Self::Http { .. } => ErrorKind::Network,
             Self::Download { .. } => ErrorKind::DownloadFailed,
             Self::AssetMissing { .. }
@@ -290,8 +284,6 @@ text_enum! {
         OwnFile => "own_file",
         /// berber cannot download a tool for this system; the user installs it.
         PlatformUnsupported => "platform_unsupported",
-        /// ffmpeg is missing on macOS, where berber does not download it.
-        FfmpegOnMacos => "ffmpeg_on_macos",
         /// A website could not be reached.
         Network => "network",
         /// A download broke off.

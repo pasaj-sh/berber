@@ -42,7 +42,8 @@ impl Worker {
     }
 
     /// Like [`Worker::spawn`], and whenever nothing is queued it also starts the oldest
-    /// stream the database has waiting, as [`Store::waiting_streams`] lists them.
+    /// stream the database has waiting, as [`Store::waiting_streams`] lists them. Missing
+    /// tools are downloaded when a stream needs them.
     pub fn spawn_auto(paths: Paths, pipeline: Pipeline) -> Result<(Self, Receiver<Event>)> {
         Self::start(paths, pipeline, true)
     }
@@ -65,7 +66,10 @@ impl Worker {
                 let setup = || -> Result<_> {
                     let store = Store::open(&paths.db_path())?;
                     store.reset_running()?;
-                    let tools = Tools::new(&paths)?;
+                    let mut tools = Tools::new(&paths)?;
+                    if auto {
+                        tools = tools.self_installing();
+                    }
                     Settings::load(&paths.config_path())?;
                     Ok((store, tools))
                 };

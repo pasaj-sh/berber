@@ -1484,10 +1484,6 @@ pub fn error(kind: ErrorKind) -> &'static str {
             "Bu sistem için araç indirilemiyor; kendin kur.",
             "Berber cannot download this tool for your system; install it yourself.",
         ),
-        E::FfmpegOnMacos => pick(
-            "ffmpeg kurulu değil; `brew install ffmpeg` ile kur.",
-            "ffmpeg is not installed; install it with `brew install ffmpeg`.",
-        ),
         E::Network => pick("Siteye ulaşılamadı.", "The website could not be reached."),
         E::DownloadFailed => pick("İndirme yarıda kesildi.", "The download broke off."),
         E::BadDownload => pick(
