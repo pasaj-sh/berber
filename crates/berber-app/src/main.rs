@@ -39,7 +39,8 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 enum Start {
     Streams,
     Review(i64),
-    Editor(i64, i64),
+    /// The stream, the short, and whether to show its framing rather than its captions.
+    Editor(i64, i64, bool),
     /// The stream, and whether to hand it to the worker straight away.
     Processing(i64, bool),
     /// The setup step, counted from 1 as the walkthrough shows it.
@@ -47,8 +48,8 @@ enum Start {
 }
 
 impl Start {
-    /// `streams`, `review:3`, `editor:3:12`, `processing:3`, `processing:3:start` or
-    /// `setup:2`, as given in `BERBER_START_SCREEN`.
+    /// `streams`, `review:3`, `editor:3:12`, `framing:3:12`, `processing:3`,
+    /// `processing:3:start` or `setup:2`, as given in `BERBER_START_SCREEN`.
     fn parse(text: &str) -> Option<Self> {
         let mut parts = text.split(':');
         let screen = parts.next()?;
@@ -61,13 +62,17 @@ impl Start {
         let start = match (screen, third) {
             (_, None) => false,
             ("processing", Some("start")) => true,
-            ("editor", Some(_)) => false,
+            ("editor" | "framing", Some(_)) => false,
             _ => return None,
         };
         Some(match screen {
             "streams" => Self::Streams,
             "review" => Self::Review(id()?),
-            "editor" => Self::Editor(id()?, third?.trim_start_matches('#').parse().ok()?),
+            "editor" | "framing" => Self::Editor(
+                id()?,
+                third?.trim_start_matches('#').parse().ok()?,
+                screen == "framing",
+            ),
             "processing" => Self::Processing(id()?, start),
             "setup" | "wizard" => Self::Setup(number.map_or(Some(1), |n| n.parse().ok())?),
             _ => return None,
@@ -141,7 +146,12 @@ fn main() -> Result<()> {
                     match start {
                         Start::Streams => {}
                         Start::Review(id) => berber.review(id, window, cx),
-                        Start::Editor(id, position) => berber.edit(id, position, window, cx),
+                        Start::Editor(id, position, framing) => {
+                            berber.edit(id, position, window, cx);
+                            if framing {
+                                berber.show_framing(cx);
+                            }
+                        }
                         Start::Processing(id, start) => {
                             berber.process(id, window, cx);
                             if start {
@@ -185,7 +195,11 @@ mod tests {
         assert!(matches!(Start::parse("wizard:4"), Some(Start::Setup(4))));
         assert!(matches!(
             Start::parse("editor:1:#12"),
-            Some(Start::Editor(1, 12))
+            Some(Start::Editor(1, 12, false))
+        ));
+        assert!(matches!(
+            Start::parse("framing:1:12"),
+            Some(Start::Editor(1, 12, true))
         ));
         assert!(Start::parse("editor:1").is_none());
         assert!(Start::parse("review:1:2").is_none());

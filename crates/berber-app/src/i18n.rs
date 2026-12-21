@@ -241,6 +241,34 @@ keys! {
         "Position and size change only this one. Shortcut: Alt-drag in the preview.";
     BackToShared => "Ortak ayara dön", "Back to the shared look";
     OwnTag => "Özel", "Own";
+    LayoutFaceScreen => "Yüz + ekran", "Camera + screen";
+    LayoutScreen => "Sadece ekran", "Screen only";
+    LayoutFace => "Sadece yüz", "Camera only";
+    LayoutGame => "Oyun: tam ekran + yuvarlak yüz", "Game: full screen + round camera";
+    BoxSize => "Boyut", "Size";
+    BoxFace => "Yüz", "Camera";
+    BoxScreen => "Ekran", "Screen";
+    FramingHint => "Kutuları sürükleyerek taşı, sağ alt köşeden boyutlandır.",
+        "Drag the boxes to move them; resize from the bottom-right corner.";
+    PreviewDragHint => "Önizlemede yüzü ve ekranı da sürükleyip köşeden boyutlandırabilirsin.",
+        "You can also drag and resize the camera and screen in the preview.";
+    ResetPlacement => "Yerleşimi sıfırla", "Reset placement";
+    CenterAcross => "Yatay ortala", "Center across";
+    CenterDown => "Dikey ortala", "Center up/down";
+    Detected => "Otomatik tespit", "Detected";
+    FindAgain => "Tekrar bul", "Detect again";
+    NothingDetected => "Bu short'un kendi tespiti yok; yayının ayarı kullanılıyor.",
+        "This short has no detection of its own; the stream's is used.";
+    ApplyToStream => "Bu kutuları yayının tüm short'larına uygula",
+        "Use these boxes in every short of this stream";
+    UndoApply => "Geri al", "Undo";
+    NotForScene => "Bu sahne için önerilmez; yine de kullanılabilir.",
+        "Not suggested for this scene; you can still use it.";
+    SplitHere => "Burada böl", "Split here";
+    DeleteSection => "Bölümü sil", "Delete section";
+    TrackFraming => "Kadraj", "Framing";
+    FramingKeys => "S böl · Del bölümü sil · Ctrl+Z geri al · ◆ önerilen kesim",
+        "S split · Del delete section · Ctrl+Z undo · ◆ suggested cut";
     PositionTop => "Üst", "Top";
     PositionMiddle => "Orta", "Middle";
     PositionBottom => "Alt", "Bottom";
@@ -613,6 +641,42 @@ pub fn start_at(at: f64) -> String {
 
 pub fn end_at(at: f64) -> String {
     pick(format!("Bitiş {}", clock(at)), format!("End {}", clock(at)))
+}
+
+pub fn source_size(width: u32, height: u32) -> String {
+    pick(
+        format!("Kaynak {width}×{height}"),
+        format!("Source {width}×{height}"),
+    )
+}
+
+pub fn detected(confidence: f64, found: &str) -> String {
+    let share = (confidence * 100.0).round();
+    pick(
+        format!("{found} bulundu · güven %{share}"),
+        format!("{found} found · {share}% sure"),
+    )
+}
+
+pub fn upscale(factor: f64) -> String {
+    pick(
+        format!("Kaynak küçük: {factor:.1} kat büyütülecek, bulanık görünebilir."),
+        format!("The source is small: it is enlarged {factor:.1}×, and may look blurry."),
+    )
+}
+
+pub fn applied(count: usize) -> String {
+    pick(
+        format!("{count} short'a uygulandı"),
+        format!("Used in {count} shorts"),
+    )
+}
+
+pub fn output(layout: &str) -> String {
+    pick(
+        format!("Çıktı · 1080×1920 · {layout}"),
+        format!("Output · 1080×1920 · {layout}"),
+    )
 }
 
 pub fn clip(number: usize, at: f64) -> String {

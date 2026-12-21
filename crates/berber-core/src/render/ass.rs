@@ -90,7 +90,10 @@ pub fn uppercase(text: &str, language: &str) -> String {
     }
 }
 
-pub fn subtitles(edit: &Edit, composition: &Composition) -> Result<String> {
+/// `looks` are the edit's compositions with where each starts, as [`super::compose::looks`]
+/// gives them.
+pub fn subtitles(edit: &Edit, looks: &[(f64, Composition)]) -> Result<String> {
+    let composition = &looks[0].1;
     let captions = &edit.captions;
     let family = family(captions.style.font);
     let size = font_size(captions.size);
@@ -145,7 +148,11 @@ pub fn subtitles(edit: &Edit, composition: &Composition) -> Result<String> {
         if words.is_empty() {
             continue;
         }
-        let y = composition.cue_y(captions.place_of(cue));
+        let look = looks
+            .iter()
+            .rposition(|(at, _)| *at <= cue.start)
+            .unwrap_or(0);
+        let y = looks[look].1.cue_y(captions.place_of(cue));
         let resize = match cue.size {
             Some(own) if own != captions.size => {
                 format!("\\fs{}\\bord{}", font_size(own), outline(own))
@@ -262,7 +269,7 @@ mod tests {
     fn each_word_lights_up_in_turn() {
         let edit = edit();
         let composition = compose(&edit, 1920, 1080);
-        let ass = subtitles(&edit, &composition).unwrap();
+        let ass = subtitles(&edit, &[(0.0, composition.clone())]).unwrap();
         assert!(ass.contains("PlayResX: 1080\nPlayResY: 1920\n"), "{ass}");
         assert!(
             ass.contains("Style: Cap,Inter ExtraBold,74,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,7,0,5,60,60,0,1\n"),
@@ -298,7 +305,7 @@ mod tests {
             seconds: 2.0,
         });
         let composition = compose(&edit, 1920, 1080);
-        let ass = subtitles(&edit, &composition).unwrap();
+        let ass = subtitles(&edit, &[(0.0, composition.clone())]).unwrap();
         assert!(
             ass.contains("Style: Cap,Bricolage Grotesque ExtraBold,90,"),
             "{ass}"
@@ -313,12 +320,12 @@ mod tests {
         );
 
         edit.captions.language = "en".into();
-        let ass = subtitles(&edit, &composition).unwrap();
+        let ass = subtitles(&edit, &[(0.0, composition.clone())]).unwrap();
         assert!(ass.contains("SIKTIR (BUNU) ISTIYORUM"), "{ass}");
 
         edit.captions.style.accent = "yellow".into();
         assert!(matches!(
-            subtitles(&edit, &composition),
+            subtitles(&edit, &[(0.0, composition.clone())]),
             Err(Error::InvalidEdit(_))
         ));
     }
@@ -333,7 +340,7 @@ mod tests {
         cue.size = Some(Size::Large);
         let composition = compose(&edit, 1920, 1080);
         assert_eq!(
-            dialogues(&subtitles(&edit, &composition).unwrap()),
+            dialogues(&subtitles(&edit, &[(0.0, composition.clone())]).unwrap()),
             [
                 "Dialogue: 0,0:00:00.10,0:00:01.40,Cap,,0,0,0,,{\\pos(540,74)\\fs90\\bord9}Siktir (bunu) {\\c&H00E5FF&}istiyorum{\\c&HFFFFFF&}"
             ]
@@ -341,7 +348,7 @@ mod tests {
 
         edit.captions.cues[0].size = Some(Size::Medium);
         edit.captions.cues[0].emphasis = Some(7);
-        let ass = subtitles(&edit, &composition).unwrap();
+        let ass = subtitles(&edit, &[(0.0, composition.clone())]).unwrap();
         assert_eq!(
             dialogues(&ass).len(),
             3,
@@ -355,7 +362,7 @@ mod tests {
         let mut edit = edit();
         let composition = compose(&edit, 1920, 1080);
         let at = |edit: &Edit| {
-            let ass = subtitles(edit, &composition).unwrap();
+            let ass = subtitles(edit, &[(0.0, composition.clone())]).unwrap();
             let line = dialogues(&ass)[0].to_string();
             let from = line.find("\\pos(540,").unwrap() + 9;
             let to = from + line[from..].find(')').unwrap();

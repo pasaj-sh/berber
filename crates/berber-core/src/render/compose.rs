@@ -1,6 +1,6 @@
 //! Where everything goes on the 1080x1920 frame, for each layout.
 
-use super::edit::{Edit, MAX_Y, MIN_Y, Place, Position};
+use super::edit::{Edit, Look, MAX_Y, MIN_Y, Place, Position, Spot};
 use crate::framing::{CropBox, Layout};
 
 pub const WIDTH: u32 = 1080;
@@ -166,12 +166,86 @@ pub fn whole(width: u32, height: u32) -> CropBox {
     }
 }
 
-/// Lays out the edit on a frame, for a source of `width x height`. A layout missing the crop it
-/// needs falls back to one it can make.
+/// Lays out the start of the edit on a frame, for a source of `width x height`.
 pub fn compose(edit: &Edit, width: u32, height: u32) -> Composition {
-    let screen = edit.screen;
-    let face = edit.face;
-    match (edit.layout, face, screen) {
+    compose_look(&edit.look(), width, height)
+}
+
+pub fn looks(edit: &Edit, width: u32, height: u32) -> Vec<(f64, Composition)> {
+    edit.looks()
+        .iter()
+        .map(|(at, look)| (*at, compose_look(look, width, height)))
+        .collect()
+}
+
+/// The smallest a part moved by hand can get on the frame.
+pub const MIN_SPOT: u32 = 60;
+
+pub fn fit_spot(spot: Spot) -> Spot {
+    let w = spot.w.clamp(MIN_SPOT, WIDTH) & !1;
+    let h = spot.h.clamp(MIN_SPOT, HEIGHT) & !1;
+    Spot {
+        x: spot.x.min(WIDTH - w) & !1,
+        y: spot.y.min(HEIGHT - h) & !1,
+        w,
+        h,
+    }
+}
+
+fn moved(part: &mut Placed, spot: Spot) {
+    let spot = fit_spot(spot);
+    part.crop = shaped(part.crop, spot.w, spot.h);
+    (part.x, part.y, part.w, part.h) = (spot.x, spot.y, spot.w, spot.h);
+}
+
+/// A layout missing the crop it needs falls back to one it can make.
+pub fn compose_look(look: &Look, width: u32, height: u32) -> Composition {
+    let mut composition = laid_out(look, width, height);
+    let placement = look.placement;
+    if placement.is_empty() {
+        return composition;
+    }
+    for part in &mut composition.parts {
+        let spot = if part.camera {
+            placement.camera
+        } else {
+            placement.screen
+        };
+        if let Some(spot) = spot {
+            moved(part, spot);
+        }
+    }
+    if let (Some(round), Some(spot)) = (&mut composition.round, placement.camera) {
+        let side = spot.w.min(spot.h);
+        moved(
+            round,
+            Spot {
+                w: side,
+                h: side,
+                ..spot
+            },
+        );
+        let side = round.w.min(WIDTH - 2 * ROUND_RING);
+        (round.w, round.h) = (side, side);
+        round.x = round.x.clamp(ROUND_RING, WIDTH - side - ROUND_RING);
+        round.y = round.y.clamp(ROUND_RING, HEIGHT - side - ROUND_RING);
+    }
+    if composition.background.is_none() {
+        let covers = composition
+            .parts
+            .iter()
+            .any(|p| (p.x, p.y, p.w, p.h) == (0, 0, WIDTH, HEIGHT));
+        if !covers {
+            composition.background = composition.parts.first().map(|p| p.crop);
+        }
+    }
+    composition
+}
+
+fn laid_out(look: &Look, width: u32, height: u32) -> Composition {
+    let screen = look.screen;
+    let face = look.face;
+    match (look.layout, face, screen) {
         (Layout::FaceScreen, Some(face), Some(screen)) => face_screen(face, screen),
         (Layout::FaceScreen | Layout::Face, Some(face), _) => single(Layout::Face, face, true),
         (Layout::Game, face, screen) => {
@@ -365,6 +439,60 @@ mod tests {
         let composition = super::compose(&edit, 1920, 1080);
         assert!(composition.round.is_none());
         assert_eq!(composition.bubble, Anchor::Top(60));
+    }
+
+    #[test]
+    fn parts_go_where_they_were_put() {
+        let mut edit = edit(Layout::Game);
+        edit.placement.camera = Some(Spot {
+            x: 700,
+            y: 1500,
+            w: 300,
+            h: 200,
+        });
+        let round = compose(&edit, 1920, 1080).round.unwrap();
+        assert_eq!((round.x, round.y, round.w, round.h), (700, 1500, 200, 200));
+        assert_eq!(round.crop.w, round.crop.h);
+
+        edit.placement.camera = Some(Spot {
+            x: 1070,
+            y: 0,
+            w: 900,
+            h: 900,
+        });
+        let round = compose(&edit, 1920, 1080).round.unwrap();
+        assert_eq!(
+            (round.x, round.y),
+            (WIDTH - 900 - ROUND_RING, ROUND_RING),
+            "ring on the frame"
+        );
+
+        let mut edit = super::tests::edit(Layout::FaceScreen);
+        edit.placement.screen = Some(Spot {
+            x: 0,
+            y: 1000,
+            w: 1080,
+            h: 600,
+        });
+        let composition = compose(&edit, 1920, 1080);
+        let screen = composition.parts[1];
+        assert_eq!((screen.y, screen.h), (1000, 600));
+        assert!((f64::from(screen.crop.w) / f64::from(screen.crop.h) - 1.8).abs() < 0.02);
+    }
+
+    #[test]
+    fn every_look_is_laid_out() {
+        let mut edit = edit(Layout::FaceScreen);
+        let mut look = edit.look();
+        look.layout = Layout::Game;
+        edit.sections
+            .push(crate::render::edit::Section { at: 3.0, look });
+        let looks = looks(&edit, 1920, 1080);
+        assert_eq!(looks.len(), 2);
+        assert_eq!(
+            (looks[0].1.layout, looks[1].0, looks[1].1.layout),
+            (Layout::FaceScreen, 3.0, Layout::Game)
+        );
     }
 
     #[test]

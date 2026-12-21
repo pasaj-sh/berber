@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use berber_core::censor;
 use berber_core::framing::Framing;
-use berber_core::pipeline::{Cancel, Env, Event, Render as RenderShorts};
+use berber_core::pipeline::{Cancel, Env, Event, Render as RenderShorts, short_framing};
 use berber_core::render::ass::LEAD_S;
 use berber_core::render::captions::Stitch;
 use berber_core::render::compose::{self, Composition};
 use berber_core::render::edit::{Edit, Font, Place, Position, Size};
 use berber_core::render::levels::{self, Levels};
-use berber_core::render::session::{Edge, Session};
+use berber_core::render::session::{Edge, Kept, Session};
 use berber_core::store::Short;
 use berber_core::{Error, Paths, Pipeline, Settings, Store, Tools};
 use gpui::{
@@ -30,6 +30,8 @@ use crate::i18n::{self, K};
 use crate::player::{Media, Player};
 use crate::theme::{self, c};
 
+mod framing;
+mod guides;
 mod stage;
 
 use stage::Grab;
@@ -73,6 +75,13 @@ pub enum EditorEvent {
 enum Group {
     Text(usize),
     Move(usize),
+    Look(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Captions,
+    Framing,
 }
 
 struct Target {
@@ -108,7 +117,13 @@ pub struct EditorScreen {
     target: Option<Target>,
     session: Option<Session>,
     missing: Option<String>,
-    composition: Option<Composition>,
+    looks: Vec<(f64, Composition)>,
+    tab: Tab,
+    /// What the short's own frames were seen to show.
+    found: Option<Framing>,
+    source_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The other shorts' edits as they were before this short's boxes were put in them.
+    applied: Option<Vec<Kept>>,
     player: Entity<Player>,
     fields: Vec<Entity<TextField>>,
     field_subscriptions: Vec<Subscription>,
@@ -129,6 +144,7 @@ pub struct EditorScreen {
     tracks: Rc<Cell<Option<Bounds<Pixels>>>>,
     drag: Option<Drag>,
     grab: Option<Grab>,
+    shown: Option<stage::Shown>,
     /// The source's size, which the layout is worked out for.
     video: (u32, u32),
 }
@@ -205,7 +221,11 @@ impl EditorScreen {
             target: None,
             session: None,
             missing: None,
-            composition: None,
+            looks: Vec::new(),
+            tab: Tab::Captions,
+            found: None,
+            source_bounds: Rc::default(),
+            applied: None,
             player,
             fields: Vec::new(),
             field_subscriptions: Vec::new(),
@@ -226,6 +246,7 @@ impl EditorScreen {
             tracks: Rc::default(),
             drag: None,
             grab: None,
+            shown: None,
             video: (1920, 1080),
         }
     }
@@ -243,7 +264,9 @@ impl EditorScreen {
         self.target = None;
         self.session = None;
         self.missing = None;
-        self.composition = None;
+        self.looks.clear();
+        self.found = None;
+        self.applied = None;
         self.selected = None;
         self.history.clear();
         self.future.clear();
@@ -258,6 +281,7 @@ impl EditorScreen {
         self.view_start = 0.0;
         self.drag = None;
         self.grab = None;
+        self.shown = None;
 
         let store = &self.data.store;
         let short = match store.short_at(stream_id, position) {
@@ -281,13 +305,19 @@ impl EditorScreen {
                     .map(|f| (f.video.width, f.video.height))
                     .unwrap_or((1920, 1080));
                 self.video = (width, height);
-                let composition = compose::compose(session.edit(), width, height);
-                let media =
-                    Media::Framed(session.edit().source.clone(), stage::pieces(&composition));
+                let looks = compose::looks(session.edit(), width, height);
+                let media = Media::Framed(
+                    session.edit().source.clone(),
+                    looks
+                        .iter()
+                        .map(|(at, c)| (*at, stage::pieces(c)))
+                        .collect(),
+                );
                 let ranges = session.edit().ranges.clone();
                 self.player
                     .update(cx, |player, cx| player.load(media, &ranges, cx));
-                self.composition = Some(composition);
+                self.looks = looks;
+                self.found = short_framing(paths, stream_id, &short.ranges);
                 self.selected = (!session.cues().is_empty()).then_some(0);
                 self.session = Some(session);
             }
@@ -297,6 +327,11 @@ impl EditorScreen {
         self.target = Some(Target { stream_id, short });
         self.sync_fields(window, cx);
         self.measure_levels(cx);
+        cx.notify();
+    }
+
+    pub fn show_framing(&mut self, cx: &mut Context<Self>) {
+        self.tab = Tab::Framing;
         cx.notify();
     }
 
@@ -597,6 +632,11 @@ impl EditorScreen {
     }
 
     fn split(&mut self, _: &SplitCue, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == Tab::Framing {
+            let now = self.player.read(cx).now();
+            self.split_look(now, cx);
+            return;
+        }
         let Some(index) = self.selected else { return };
         let now = self.player.read(cx).now();
         let second = self
@@ -614,6 +654,10 @@ impl EditorScreen {
     }
 
     fn delete(&mut self, _: &DeleteCue, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == Tab::Framing {
+            self.remove_look(cx);
+            return;
+        }
         let Some(index) = self.selected else { return };
         let count = self.session.as_ref().map_or(0, |s| s.cues().len());
         self.selected = (count > 1).then(|| index.min(count - 2));
@@ -873,38 +917,20 @@ impl EditorScreen {
                     .border_color(c(theme::LINE_INPUT))
                     .bg(c(theme::FIELD))
                     .child(
-                        div()
-                            .h(px(32.))
-                            .px(px(14.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(7.))
-                            .bg(c(theme::SEGMENT_ACTIVE))
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::EXTRA_BOLD)
-                            .child(i18n::t(K::TabCaptions)),
+                        tab("tab-captions", K::TabCaptions, self.tab == Tab::Captions).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.tab = Tab::Captions;
+                                cx.notify();
+                            }),
+                        ),
                     )
                     .child(
-                        div()
-                            .h(px(32.))
-                            .px(px(14.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .rounded(px(7.))
-                            .text_size(px(13.))
-                            .text_color(c(theme::DISABLED))
-                            .cursor(CursorStyle::OperationNotAllowed)
-                            .child(i18n::t(K::TabFraming))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .px(px(5.))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(c(theme::LINE_INPUT))
-                                    .child(i18n::t(K::ComingSoon)),
-                            ),
+                        tab("tab-framing", K::TabFraming, self.tab == Tab::Framing).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.tab = Tab::Framing;
+                                cx.notify();
+                            }),
+                        ),
                     ),
             )
             .children(status)
@@ -1425,25 +1451,34 @@ impl EditorScreen {
             .and_then(|i| self.session.as_ref()?.cues().get(i))
             .is_some_and(|c| c.words.len() > 1);
 
+        let framing = self.tab == Tab::Framing;
+        let look = self.look_now(cx);
+        let (split_text, delete_text, hint, can_delete) = if framing {
+            (K::SplitHere, K::DeleteSection, K::FramingKeys, look > 0)
+        } else {
+            (K::Split, K::DeleteCue, K::EditorHint, selected.is_some())
+        };
         let toolbar = div()
             .flex()
             .items_center()
             .gap(px(8.))
             .child(
-                tool_button("split", i18n::t(K::Split), "S", can_split)
+                tool_button("split", i18n::t(split_text), "S", framing || can_split)
                     .on_click(cx.listener(|this, _, window, cx| this.split(&SplitCue, window, cx))),
             )
             .child(
-                tool_button("delete-cue", i18n::t(K::DeleteCue), "⌫", selected.is_some()).on_click(
+                tool_button("delete-cue", i18n::t(delete_text), "⌫", can_delete).on_click(
                     cx.listener(|this, _, window, cx| this.delete(&DeleteCue, window, cx)),
                 ),
             )
-            .child(tool_button(
-                "cut-silences",
-                i18n::t(K::CutSilences),
-                "",
-                false,
-            ))
+            .when(!framing, |d| {
+                d.child(tool_button(
+                    "cut-silences",
+                    i18n::t(K::CutSilences),
+                    "",
+                    false,
+                ))
+            })
             .child(
                 div()
                     .flex_1()
@@ -1452,7 +1487,7 @@ impl EditorScreen {
                     .truncate()
                     .text_size(px(11.))
                     .text_color(c(theme::FAINT))
-                    .child(i18n::t(K::EditorHint)),
+                    .child(i18n::t(hint)),
             )
             .child(
                 div()
@@ -1497,20 +1532,31 @@ impl EditorScreen {
                     .items_center()
                     .child(i18n::t(K::TrackVideo)),
             )
-            .child(
-                div()
-                    .h(px(40.))
-                    .flex()
-                    .items_center()
-                    .child(i18n::t(K::TrackCaptions)),
-            )
-            .child(
-                div()
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .child(i18n::t(K::TrackChat)),
-            )
+            .when(!framing, |d| {
+                d.child(
+                    div()
+                        .h(px(40.))
+                        .flex()
+                        .items_center()
+                        .child(i18n::t(K::TrackCaptions)),
+                )
+                .child(
+                    div()
+                        .h(px(28.))
+                        .flex()
+                        .items_center()
+                        .child(i18n::t(K::TrackChat)),
+                )
+            })
+            .when(framing, |d| {
+                d.child(
+                    div()
+                        .h(px(74.))
+                        .flex()
+                        .items_center()
+                        .child(i18n::t(K::TrackFraming)),
+                )
+            })
             .child(
                 div()
                     .h(px(44.))
@@ -1723,6 +1769,11 @@ impl EditorScreen {
                 .bg(c(theme::GREEN))
         });
 
+        let looks = if framing {
+            self.framing_track(share, span, cx)
+        } else {
+            Vec::new()
+        };
         let bounds = self.tracks.clone();
         let weak = cx.weak_entity();
         let dragging = self.drag.is_some();
@@ -1775,8 +1826,19 @@ impl EditorScreen {
                     .children(ticks),
             )
             .child(div().relative().h(px(44.)).children(clips))
-            .child(div().relative().h(px(40.)).children(blocks))
-            .child(div().relative().h(px(28.)).children(chat))
+            .when(!framing, |d| {
+                d.child(div().relative().h(px(40.)).children(blocks))
+                    .child(div().relative().h(px(28.)).children(chat))
+            })
+            .when(framing, |d| {
+                d.child(
+                    div()
+                        .relative()
+                        .h(px(74.))
+                        .pt(px(10.))
+                        .child(div().relative().size_full().children(looks)),
+                )
+            })
             .child(
                 div()
                     .h(px(44.))
@@ -1797,6 +1859,27 @@ impl EditorScreen {
             .child(toolbar)
             .child(div().flex().gap(px(10.)).child(names).child(tracks))
     }
+}
+
+fn tab(id: &'static str, key: K, on: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(32.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .rounded(px(7.))
+        .text_size(px(13.))
+        .cursor_pointer()
+        .when(on, |d| {
+            d.bg(c(theme::SEGMENT_ACTIVE))
+                .font_weight(FontWeight::EXTRA_BOLD)
+        })
+        .when(!on, |d| {
+            d.text_color(c(theme::MUTED))
+                .hover(|s| s.text_color(c(theme::TEXT)))
+        })
+        .child(i18n::t(key))
 }
 
 fn font_family(font: Font) -> &'static str {
@@ -1934,8 +2017,10 @@ impl Render for EditorScreen {
                     .min_h_0()
                     .flex()
                     .child(self.preview(window, cx))
-                    .child(self.caption_list(cx))
-                    .child(self.panel(cx)),
+                    .map(|body| match self.tab {
+                        Tab::Captions => body.child(self.caption_list(cx)).child(self.panel(cx)),
+                        Tab::Framing => body.child(self.framing_body(cx)),
+                    }),
             )
             .child(
                 div()

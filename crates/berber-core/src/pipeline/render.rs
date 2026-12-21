@@ -214,8 +214,9 @@ fn make(
     let dir = std::path::absolute(ctx.paths().short_dir(id, position))
         .map_err(Error::io(ctx.stream_dir()))?;
     crate::paths::create(dir.clone())?;
-    let composition = compose::compose(edit, info.width, info.height);
-    let overlays = render::write_overlays(edit, &composition, &dir)?;
+    let looks = compose::looks(edit, info.width, info.height);
+    let composition = looks[0].1.clone();
+    let overlays = render::write_overlays(edit, &looks, &dir)?;
     let fonts_arg = render::relative(&dir, &fonts_dir).unwrap_or(fonts_dir);
     let partial = Path::new("short.mp4.part");
     let args = graph::args(

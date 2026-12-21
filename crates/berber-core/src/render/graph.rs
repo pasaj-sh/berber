@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::compose::{Composition, HEIGHT, Placed, ROUND_CAM, ROUND_RING, WIDTH};
+use super::compose::{self, Composition, HEIGHT, Placed, ROUND_CAM, ROUND_RING, WIDTH};
 use super::edit::{Corner, Edit};
 use super::encoder::Encoder;
 use crate::framing::CropBox;
@@ -77,6 +77,100 @@ fn placed(input: &str, part: &Placed) -> String {
     )
 }
 
+/// Where the round camera's mask and rim come from: the inputs themselves, or copies of them.
+enum Round {
+    Inputs(usize, usize),
+    Labels(String, String),
+}
+
+/// One composition drawn from the stream `head` ends in; returns the picture's label.
+fn picture(
+    graph: &mut Graph,
+    head: String,
+    copy: &str,
+    composition: &Composition,
+    sources: Round,
+) -> String {
+    let uses = usize::from(composition.background.is_some())
+        + composition.parts.len()
+        + usize::from(composition.round.is_some());
+    let copies: Vec<String> = (0..uses).map(|i| format!("[{copy}{i}]")).collect();
+    graph.add(format!("{head},split={uses}{}", copies.join("")));
+    let mut copies = copies.into_iter();
+    let mut take = || copies.next().expect("one copy per use");
+
+    // `hue` rather than `eq`, which only GPL builds of ffmpeg have; b=-4.2 is eq's
+    // brightness=-0.42.
+    let mut base = graph.label();
+    let mut parts = composition.parts.iter();
+    match composition.background {
+        Some(background) => graph.add(format!(
+            "{}{},scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},\
+             gblur=sigma=40:steps=3,hue=s=0.8:b=-4.2,scale={WIDTH}:{HEIGHT}{base}",
+            take(),
+            crop(background),
+            WIDTH / 4,
+            HEIGHT / 4,
+            WIDTH / 4,
+            HEIGHT / 4,
+        )),
+        None => {
+            let first = parts.next().expect("a composition has parts");
+            graph.add(format!("{}{base}", placed(&take(), first)));
+        }
+    }
+    for part in parts {
+        let label = graph.label();
+        graph.add(format!("{}{label}", placed(&take(), part)));
+        overlay(graph, &mut base, label, format!("{}:{}", part.x, part.y));
+    }
+
+    if let Some(round) = &composition.round {
+        let cam = graph.label();
+        graph.add(format!("{}{cam}", placed(&take(), round)));
+        let cut = graph.label();
+        let ring = (round.w + 2 * ROUND_RING, round.h + 2 * ROUND_RING);
+        let rim = match sources {
+            Round::Inputs(mask, rim) => {
+                graph.add(format!(
+                    "[{mask}:v]format=gray,scale={}:{}[m{mask}];{cam}[m{mask}]alphamerge{cut}",
+                    round.w, round.h
+                ));
+                format!("[{rim}:v]")
+            }
+            Round::Labels(mask, rim) => {
+                let scaled = graph.label();
+                graph.add(format!(
+                    "{mask}scale={}:{}{scaled};{cam}{scaled}alphamerge{cut}",
+                    round.w, round.h
+                ));
+                rim
+            }
+        };
+        let rim = if round.w == ROUND_CAM {
+            rim
+        } else {
+            let scaled = graph.label();
+            graph.add(format!("{rim}scale={}:{}{scaled}", ring.0, ring.1));
+            scaled
+        };
+        overlay(
+            graph,
+            &mut base,
+            rim,
+            format!("{}:{}", round.x - ROUND_RING, round.y - ROUND_RING),
+        );
+        overlay(graph, &mut base, cut, format!("{}:{}", round.x, round.y));
+    }
+    base
+}
+
+fn overlay(graph: &mut Graph, base: &mut String, top: String, at: String) {
+    let out = graph.label();
+    graph.add(format!("{base}{top}overlay={at}{out}"));
+    *base = out;
+}
+
 /// The filter graph. Inputs are numbered as [`inputs`] lays them out.
 pub fn filter(
     edit: &Edit,
@@ -108,79 +202,64 @@ pub fn filter(
     let audio_out = if source.has_audio { "[ca]" } else { "" };
     graph.add(format!("{joined}concat=n={n}:v=1:a={audio}[cv]{audio_out}"));
 
-    let uses = usize::from(composition.background.is_some())
-        + composition.parts.len()
-        + usize::from(composition.round.is_some());
-    let copies: Vec<String> = (0..uses).map(|i| format!("[c{i}]")).collect();
-    graph.add(format!(
-        "[cv]fps={fps},setsar=1,split={uses}{}",
-        copies.join("")
-    ));
-    let mut copies = copies.into_iter();
-    let mut take = || copies.next().expect("one copy per use");
-
-    // `hue` rather than `eq`, which only GPL builds of ffmpeg have; b=-4.2 is eq's
-    // brightness=-0.42.
-    let mut base = graph.label();
-    let mut parts = composition.parts.iter();
-    match composition.background {
-        Some(background) => graph.add(format!(
-            "{}{},scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},\
-             gblur=sigma=40:steps=3,hue=s=0.8:b=-4.2,scale={WIDTH}:{HEIGHT}{base}",
-            take(),
-            crop(background),
-            WIDTH / 4,
-            HEIGHT / 4,
-            WIDTH / 4,
-            HEIGHT / 4,
-        )),
-        None => {
-            let first = parts.next().expect("a composition has parts");
-            graph.add(format!("{}{base}", placed(&take(), first)));
-        }
-    }
-    let overlay = |graph: &mut Graph, base: &mut String, top: String, at: String| {
-        let out = graph.label();
-        graph.add(format!("{base}{top}overlay={at}{out}"));
-        *base = out;
-    };
-    for part in parts {
-        let label = graph.label();
-        graph.add(format!("{}{label}", placed(&take(), part)));
-        overlay(
-            &mut graph,
-            &mut base,
-            label,
-            format!("{}:{}", part.x, part.y),
-        );
-    }
-
     let mut input = n;
     if overlays.bubble.is_some() {
         input += 1;
     }
-    if let Some(round) = &composition.round {
-        let (mask, rim) = (input, input + 1);
+    let looks = if edit.sections.is_empty() {
+        vec![(0.0, composition.clone())]
+    } else {
+        compose::looks(edit, source.width, source.height)
+    };
+    let rounds = looks.iter().filter(|(_, c)| c.round.is_some()).count();
+    let (mask, rim) = (input, input + 1);
+    if rounds > 0 {
         input += 2;
-        let cam = graph.label();
-        graph.add(format!("{}{cam}", placed(&take(), round)));
-        let cut = graph.label();
-        graph.add(format!(
-            "[{mask}:v]format=gray,scale={ROUND_CAM}:{ROUND_CAM}[m{mask}];{cam}[m{mask}]alphamerge{cut}"
-        ));
-        overlay(
-            &mut graph,
-            &mut base,
-            format!("[{rim}:v]"),
-            format!("{}:{}", round.x - ROUND_RING, round.y - ROUND_RING),
-        );
-        overlay(
-            &mut graph,
-            &mut base,
-            cut,
-            format!("{}:{}", round.x, round.y),
-        );
     }
+    let mut base = if looks.len() == 1 {
+        picture(
+            &mut graph,
+            format!("[cv]fps={fps},setsar=1"),
+            "c",
+            composition,
+            Round::Inputs(mask, rim),
+        )
+    } else {
+        let k = looks.len();
+        let streams: String = (0..k).map(|i| format!("[v{i}]")).collect();
+        graph.add(format!("[cv]fps={fps},setsar=1,split={k}{streams}"));
+        if rounds > 0 {
+            let masks: String = (0..rounds).map(|i| format!("[mk{i}]")).collect();
+            let rims: String = (0..rounds).map(|i| format!("[rk{i}]")).collect();
+            graph.add(format!("[{mask}:v]format=gray,split={rounds}{masks}"));
+            graph.add(format!("[{rim}:v]split={rounds}{rims}"));
+        }
+        let mut pictures = String::new();
+        let mut round = 0;
+        for (i, (at, look)) in looks.iter().enumerate() {
+            let end = looks
+                .get(i + 1)
+                .map(|(next, _)| format!(":end={next:.3}"))
+                .unwrap_or_default();
+            let labels = Round::Labels(format!("[mk{round}]"), format!("[rk{round}]"));
+            if look.round.is_some() {
+                round += 1;
+            }
+            let drawn = picture(
+                &mut graph,
+                format!("[v{i}]trim=start={at:.3}{end},setpts=PTS-STARTPTS"),
+                &format!("c{i}_"),
+                look,
+                labels,
+            );
+            graph.add(format!("{drawn}setsar=1[p{i}]"));
+            pictures.push_str(&format!("[p{i}]"));
+        }
+        let out = graph.label();
+        graph.add(format!("{pictures}concat=n={k}:v=1:a=0{out}"));
+        out
+    };
+    let composition = &looks[edit.look_index(edit.chat.as_ref().map_or(0.0, |c| c.at))].1;
 
     if let (Some((w, h)), Some(chat)) = (overlays.bubble, &edit.chat) {
         let bubble = graph.label();
@@ -292,7 +371,14 @@ pub fn inputs(
             BUBBLE_FILE,
         ]);
     }
-    if composition.round.is_some() {
+    let round = if edit.sections.is_empty() {
+        composition.round.is_some()
+    } else {
+        compose::looks(edit, source.width, source.height)
+            .iter()
+            .any(|(_, c)| c.round.is_some())
+    };
+    if round {
         push(&["-i", MASK_FILE, "-i", RIM_FILE]);
     }
     if let Some(logo) = &overlays.logo {
@@ -359,7 +445,7 @@ mod tests {
     use crate::framing::Layout;
     use crate::render::compose::compose;
     use crate::render::edit::tests::{framing, overlay, segments, short};
-    use crate::render::edit::{EndCard, Logo, Seen, generate};
+    use crate::render::edit::{EndCard, Logo, Look, Placement, Section, Seen, Spot, generate};
     use crate::render::encoder::PREFERENCE;
     use crate::settings::Settings;
 
@@ -577,6 +663,193 @@ mod tests {
                 .join(" ")
                 .ends_with("-i bubble.png -i round-mask.png -i round-rim.png"),
             "{inputs:?}"
+        );
+    }
+
+    fn two_looks() -> Edit {
+        let mut edit = edit(Layout::FaceScreen);
+        edit.sections.push(Section {
+            at: 6.0,
+            look: Look {
+                layout: Layout::Game,
+                screen: Some(CropBox {
+                    x: 656,
+                    y: 0,
+                    w: 608,
+                    h: 1080,
+                }),
+                face: Some(CropBox {
+                    x: 1500,
+                    y: 40,
+                    w: 220,
+                    h: 220,
+                }),
+                placement: Placement {
+                    camera: Some(Spot {
+                        x: 600,
+                        y: 1300,
+                        w: 300,
+                        h: 300,
+                    }),
+                    screen: None,
+                },
+            },
+        });
+        edit
+    }
+
+    #[test]
+    fn each_look_draws_its_own_stretch() {
+        let edit = two_looks();
+        let composition = compose(&edit, 1920, 1080);
+        let overlays = Overlays {
+            bubble: Some((960, 300)),
+            logo: None,
+        };
+        let filter = filter(
+            &edit,
+            &SOURCE,
+            &composition,
+            &overlays,
+            &PREFERENCE[0],
+            "fonts",
+        );
+        let chains = chains(&filter);
+        assert_eq!(
+            chains[3..7],
+            [
+                "[cv]fps=60,setsar=1,split=2[v0][v1]",
+                "[3:v]format=gray,split=1[mk0]",
+                "[4:v]split=1[rk0]",
+                "[v0]trim=start=0.000:end=6.000,setpts=PTS-STARTPTS,split=3[c0_0][c0_1][c0_2]",
+            ]
+        );
+        assert_eq!(
+            chains[12..23],
+            [
+                "[t5]setsar=1[p0]",
+                "[v1]trim=start=6.000,setpts=PTS-STARTPTS,split=2[c1_0][c1_1]",
+                "[c1_0]crop=608:1080:656:0,scale=1080:1920:flags=lanczos[t6]",
+                "[c1_1]crop=220:220:1500:40,scale=300:300:flags=lanczos,unsharp=5:5:0.7[t7]",
+                "[mk0]scale=300:300[t9]",
+                "[t7][t9]alphamerge[t8]",
+                "[rk0]scale=316:316[t10]",
+                "[t6][t10]overlay=592:1292[t11]",
+                "[t11][t8]overlay=600:1300[t12]",
+                "[t12]setsar=1[p1]",
+                "[p0][p1]concat=n=2:v=1:a=0[t13]",
+            ]
+        );
+        let inputs: Vec<String> = inputs(&edit, &SOURCE, &composition, &overlays)
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            inputs
+                .join(" ")
+                .ends_with("-i round-mask.png -i round-rim.png")
+        );
+    }
+
+    #[test]
+    fn an_edit_without_looks_draws_as_before() {
+        let edit = edit(Layout::FaceScreen);
+        let json = serde_json::to_value(&edit).unwrap();
+        assert!(json.get("sections").is_none() && json.get("placement").is_none());
+        let back: Edit = serde_json::from_value(json).unwrap();
+        let composition = compose(&back, 1920, 1080);
+        let overlays = Overlays {
+            bubble: None,
+            logo: None,
+        };
+        let before = filter(&edit, &SOURCE, &composition, &overlays, &PREFERENCE[0], "f");
+        assert_eq!(
+            filter(&back, &SOURCE, &composition, &overlays, &PREFERENCE[0], "f"),
+            before
+        );
+        assert!(!before.contains("trim=") && !before.contains("concat=n=1:v=1:a=0"));
+    }
+
+    /// Renders two seconds of a made-up stream, camera over screen and then the game layout,
+    /// and checks the picture changes where the second look starts.
+    #[test]
+    fn renders_two_looks() {
+        let ok = |c: &mut std::process::Command| c.output().is_ok_and(|o| o.status.success());
+        if !ok(std::process::Command::new("ffmpeg").arg("-version")) {
+            eprintln!("skipped: ffmpeg is not on PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("stream.mp4");
+        let made = ok(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("color=c=blue:size=1920x1080:rate=10:duration=4")
+            .args(["-vf", "drawbox=x=1500:y=40:w=390:h=220:color=red:t=fill"])
+            .args(["-c:v", "mpeg4", "-q:v", "4", "-y"])
+            .arg(&video));
+        if !made {
+            eprintln!("skipped: this ffmpeg cannot make the test video");
+            return;
+        }
+        let mut edit = two_looks();
+        edit.source = video;
+        edit.ranges = vec![(0.0, 2.0)];
+        edit.sections[0].at = 1.0;
+        edit.chat = None;
+        edit.captions.cues.clear();
+        let source = SourceInfo {
+            width: 1920,
+            height: 1080,
+            fps: 10.0,
+            has_audio: false,
+        };
+        let looks = compose::looks(&edit, 1920, 1080);
+        let overlays = crate::render::write_overlays(&edit, &looks, dir.path()).unwrap();
+        let encoder = Encoder {
+            name: "mpeg4",
+            args: &["-q:v", "4"],
+            device: None,
+        };
+        let out = dir.path().join("short.mp4");
+        let fonts = dir.path().to_string_lossy().into_owned();
+        let status = std::process::Command::new("ffmpeg")
+            .current_dir(dir.path())
+            .args(args(
+                &edit,
+                &source,
+                &looks[0].1,
+                &overlays,
+                &encoder,
+                &fonts,
+                &out,
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let pixel = |at: f64, (x, y): (u32, u32)| {
+            let out = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-ss", &format!("{at}"), "-i"])
+                .arg(dir.path().join("short.mp4"))
+                .args(["-frames:v", "1", "-vf", &format!("crop=2:2:{x}:{y}")])
+                .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
+                .output()
+                .unwrap();
+            [out.stdout[0], out.stdout[1], out.stdout[2]]
+        };
+        let red = |p: [u8; 3]| p[0] > 150 && p[2] < 100;
+        let blue = |p: [u8; 3]| p[2] > 150 && p[0] < 100;
+        assert!(red(pixel(0.3, (540, 400))), "the camera on top first");
+        assert!(
+            blue(pixel(1.6, (540, 400))),
+            "then the game filling the frame"
+        );
+        assert!(
+            red(pixel(1.6, (750, 1450))),
+            "with the camera round where it was put"
         );
     }
 

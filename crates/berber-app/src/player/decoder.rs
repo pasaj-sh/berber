@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +66,7 @@ pub fn probe(ffprobe: &Path, path: &Path) -> Result<VideoInfo> {
 pub struct DecodedFrame {
     pub pts: f64,
     pub image: Arc<RenderImage>,
+    pub small: Option<Arc<RenderImage>>,
 }
 
 pub struct Clock {
@@ -137,72 +138,20 @@ pub struct Counters {
     pub audio_underruns: AtomicU64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Piece {
-    /// `(x, y, w, h)` in pixels of the source.
-    pub crop: (u32, u32, u32, u32),
-    /// `(x, y, w, h)` as shares of the frame's width and height.
-    pub at: (f64, f64, f64, f64),
-    pub blur: bool,
-    pub round: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Picture {
     Fill,
     Letterbox,
-    Composed(Vec<Piece>),
 }
 
 impl Picture {
-    fn filter(&self, (w, h): (u32, u32)) -> String {
+    fn filter(self, (w, h): (u32, u32)) -> String {
         match self {
             Self::Fill => format!("scale={w}:{h}:flags=bilinear"),
             Self::Letterbox => format!(
                 "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,\
                  pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x111114"
             ),
-            Self::Composed(pieces) if pieces.is_empty() => Self::Letterbox.filter((w, h)),
-            Self::Composed(pieces) => {
-                let n = pieces.len();
-                let mut graph = format!("split={}[base]", n + 1);
-                for i in 0..n {
-                    graph.push_str(&format!("[s{i}]"));
-                }
-                graph.push_str(&format!(
-                    ";[base]scale={w}:{h},drawbox=x=0:y=0:w={w}:h={h}:color=0x111114:t=fill[c0]"
-                ));
-                let px = |share: f64, of: u32| (share * f64::from(of)).round() as i64;
-                for (i, piece) in pieces.iter().enumerate() {
-                    let (cx, cy, cw, ch) = piece.crop;
-                    let (x, y, pw, ph) = piece.at;
-                    let pw = px(pw, w).max(2);
-                    let ph = px(ph, h).max(2);
-                    let blur = if piece.blur {
-                        ",boxblur=10:1,eq=brightness=-0.15"
-                    } else {
-                        ""
-                    };
-                    let round = if piece.round {
-                        ",format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':\
-                         a='255*lte(hypot(X-W/2,Y-H/2),W/2)'"
-                    } else {
-                        ""
-                    };
-                    let out = if i + 1 == n {
-                        String::new()
-                    } else {
-                        format!("[c{}]", i + 1)
-                    };
-                    graph.push_str(&format!(
-                        ";[s{i}]crop={cw}:{ch}:{cx}:{cy},scale={pw}:{ph}:flags=bilinear{blur}{round}[p{i}];\
-                         [c{i}][p{i}]overlay={}:{}{out}",
-                        px(x, w),
-                        px(y, h)
-                    ));
-                }
-                graph
-            }
         }
     }
 }
@@ -215,8 +164,10 @@ pub struct Request<'a> {
     pub end: f64,
     /// The picture's size on screen, in device pixels.
     pub size: (u32, u32),
-    pub picture: &'a Picture,
+    pub picture: Picture,
     pub paused: bool,
+    /// Also hand over a small copy of a picture now and then, to draw blurred.
+    pub small: bool,
     /// The gain, as `f32` bits, read on every sound callback so it can change while playing.
     pub volume: Arc<AtomicU32>,
 }
@@ -226,13 +177,32 @@ pub struct Decoder {
     pub counters: Arc<Counters>,
     fps: f64,
     end: f64,
-    frames: Receiver<DecodedFrame>,
     pending: Option<DecodedFrame>,
-    video_done: Arc<AtomicBool>,
+    video: Video,
     audio_drained: Option<Arc<AtomicBool>>,
+    /// Whether the sound may play; the device may start calling before it is paused.
+    sounding: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     children: Arc<Mutex<Vec<Child>>>,
     stream: Option<cpal::Stream>,
+}
+
+/// One ffmpeg turning the stretch into pictures, which can be replaced without the sound.
+struct Video {
+    frames: Receiver<DecodedFrame>,
+    done: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl Video {
+    fn halt(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            child.kill().ok();
+            child.wait().ok();
+        }
+    }
 }
 
 impl Decoder {
@@ -240,17 +210,8 @@ impl Decoder {
         let stop = Arc::new(AtomicBool::new(false));
         let children = Arc::new(Mutex::new(Vec::new()));
         let counters = Arc::new(Counters::default());
-        let video_done = Arc::new(AtomicBool::new(false));
-
-        let (tx, frames) = sync_channel(VIDEO_QUEUE);
-        spawn_video(
-            ffmpeg,
-            &request,
-            tx,
-            stop.clone(),
-            children.clone(),
-            video_done.clone(),
-        )?;
+        let sounding = Arc::new(AtomicBool::new(!request.paused));
+        let video = spawn_video(ffmpeg, &request, request.start)?;
 
         let audio = if request.info.has_audio {
             match open_audio(
@@ -259,6 +220,7 @@ impl Decoder {
                 stop.clone(),
                 children.clone(),
                 counters.clone(),
+                sounding.clone(),
             ) {
                 Ok(audio) => Some(audio),
                 Err(e) => {
@@ -282,10 +244,10 @@ impl Decoder {
             counters,
             fps: request.info.fps,
             end: request.end,
-            frames,
             pending: None,
-            video_done,
+            video,
             audio_drained,
+            sounding,
             stop,
             children,
             stream,
@@ -300,7 +262,7 @@ impl Decoder {
         loop {
             let next = match self.pending.take() {
                 Some(f) => f,
-                None => match self.frames.try_recv() {
+                None => match self.video.frames.try_recv() {
                     Ok(f) => f,
                     Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                 },
@@ -320,7 +282,7 @@ impl Decoder {
     pub fn next_due_in(&mut self) -> Duration {
         let frame = 1.0 / self.fps;
         if self.pending.is_none() {
-            self.pending = self.frames.try_recv().ok();
+            self.pending = self.video.frames.try_recv().ok();
         }
         let wait = match &self.pending {
             Some(f) => f.pts - 0.5 * frame - self.clock.now(),
@@ -331,17 +293,30 @@ impl Decoder {
 
     pub fn finished(&mut self) -> bool {
         if self.pending.is_none() {
-            self.pending = self.frames.try_recv().ok();
+            self.pending = self.video.frames.try_recv().ok();
         }
-        let pictures_done = self.video_done.load(Ordering::Relaxed) && self.pending.is_none();
-        let sound_done = self
-            .audio_drained
-            .as_ref()
-            .is_none_or(|d| d.load(Ordering::Relaxed));
-        pictures_done && (sound_done || self.clock.now() >= self.end - 0.05)
+        // Once the sound has run out its clock stops, so pictures stamped after it would
+        // never come due.
+        if let Some(drained) = &self.audio_drained {
+            return drained.load(Ordering::Relaxed);
+        }
+        let pictures_done = self.video.done.load(Ordering::Relaxed) && self.pending.is_none();
+        pictures_done && self.clock.now() >= self.end - 0.05
+    }
+
+    /// Decodes the pictures again for another size from where the clock is, leaving the sound
+    /// as it is.
+    pub fn resize(&mut self, ffmpeg: &Path, mut request: Request<'_>) -> Result<()> {
+        request.start = self.clock.now().min(self.end);
+        let video = spawn_video(ffmpeg, &request, request.start)?;
+        self.video.halt();
+        self.video = video;
+        self.pending = None;
+        Ok(())
     }
 
     pub fn set_paused(&mut self, paused: bool) {
+        self.sounding.store(!paused, Ordering::Relaxed);
         if paused {
             self.clock.pause();
             if let Some(s) = &self.stream {
@@ -358,6 +333,7 @@ impl Decoder {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
+        self.video.halt();
         self.stop.store(true, Ordering::Relaxed);
         for mut child in self.children.lock().unwrap().drain(..) {
             child.kill().ok();
@@ -366,17 +342,14 @@ impl Drop for Decoder {
     }
 }
 
-fn spawn_video(
-    ffmpeg: &Path,
-    request: &Request<'_>,
-    tx: SyncSender<DecodedFrame>,
-    stop: Arc<AtomicBool>,
-    children: Arc<Mutex<Vec<Child>>>,
-    done: Arc<AtomicBool>,
-) -> Result<()> {
+/// A picture this many times smaller each way is what gets blurred.
+const SMALL: u32 = 20;
+/// How many pictures go by between small copies.
+const SMALL_EVERY: u64 = 12;
+
+fn spawn_video(ffmpeg: &Path, request: &Request<'_>, start: f64) -> Result<Video> {
     let (w, h) = request.size;
     let fps = request.info.fps;
-    let start = request.start;
     let filter = request.picture.filter((w, h));
     let mut child = Command::new(ffmpeg)
         .args(["-nostdin", "-loglevel", "error"])
@@ -393,8 +366,15 @@ fn spawn_video(
         .spawn()
         .context("starting ffmpeg for the picture")?;
     let mut out = child.stdout.take().unwrap();
-    children.lock().unwrap().push(child);
-
+    let (tx, frames) = sync_channel(VIDEO_QUEUE);
+    let video = Video {
+        frames,
+        done: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(AtomicBool::new(false)),
+        child: Arc::new(Mutex::new(Some(child))),
+    };
+    let (done, stop) = (video.done.clone(), video.stop.clone());
+    let small = request.small;
     std::thread::Builder::new()
         .name("video-decode".into())
         .spawn(move || {
@@ -405,6 +385,8 @@ fn spawn_video(
                 if out.read_exact(&mut buf).is_err() {
                     break;
                 }
+                let small =
+                    (small && index.is_multiple_of(SMALL_EVERY)).then(|| shrink(&buf, w, h));
                 // GPUI wants BGRA bytes; ffmpeg already wrote BGRA, the buffer type is only a carrier.
                 let Some(img) = image::RgbaImage::from_raw(w, h, buf) else {
                     break;
@@ -412,13 +394,41 @@ fn spawn_video(
                 let image = Arc::new(RenderImage::new([image::Frame::new(img)]));
                 let pts = start + index as f64 / fps;
                 index += 1;
-                if tx.send(DecodedFrame { pts, image }).is_err() {
+                if tx.send(DecodedFrame { pts, image, small }).is_err() {
                     break;
                 }
             }
             done.store(true, Ordering::Relaxed);
         })?;
-    Ok(())
+    Ok(video)
+}
+
+fn shrink(bgra: &[u8], w: u32, h: u32) -> Arc<RenderImage> {
+    let (sw, sh) = ((w / SMALL).max(1), (h / SMALL).max(1));
+    let mut out = vec![0u8; (sw * sh * 4) as usize];
+    let step = (SMALL / 4).max(1);
+    for y in 0..sh {
+        for x in 0..sw {
+            let mut sum = [0u32; 4];
+            let mut n = 0;
+            for dy in (0..SMALL).step_by(step as usize) {
+                for dx in (0..SMALL).step_by(step as usize) {
+                    let (px, py) = ((x * SMALL + dx).min(w - 1), (y * SMALL + dy).min(h - 1));
+                    let at = ((py * w + px) * 4) as usize;
+                    for (s, v) in sum.iter_mut().zip(&bgra[at..at + 4]) {
+                        *s += u32::from(*v);
+                    }
+                    n += 1;
+                }
+            }
+            let at = ((y * sw + x) * 4) as usize;
+            for (o, s) in out[at..at + 4].iter_mut().zip(sum) {
+                *o = (s / n) as u8;
+            }
+        }
+    }
+    let img = image::RgbaImage::from_raw(sw, sh, out).expect("sized to fit");
+    Arc::new(RenderImage::new([image::Frame::new(img)]))
 }
 
 struct Audio {
@@ -433,6 +443,7 @@ fn open_audio(
     stop: Arc<AtomicBool>,
     children: Arc<Mutex<Vec<Child>>>,
     counters: Arc<Counters>,
+    sounding: Arc<AtomicBool>,
 ) -> Result<Audio> {
     let device = cpal::default_host()
         .default_output_device()
@@ -509,6 +520,10 @@ fn open_audio(
                 .playback
                 .saturating_duration_since(ts.callback)
                 .as_secs_f64();
+            if !sounding.load(Ordering::Relaxed) {
+                data.fill(0.0);
+                return;
+            }
             cb_clock.on_callback(start + played_frames as f64 / rate as f64, latency);
             let gain = f32::from_bits(volume.load(Ordering::Relaxed));
             let mut real = 0;
@@ -573,35 +588,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn composed_pictures_are_one_filter_graph() {
-        let picture = Picture::Composed(vec![
-            Piece {
-                crop: (0, 0, 1920, 1080),
-                at: (0.0, 0.0, 1.0, 1.0),
-                blur: true,
-                round: false,
-            },
-            Piece {
-                crop: (1500, 40, 390, 220),
-                at: (0.0, 0.25, 1.0, 0.25),
-                blur: false,
-                round: true,
-            },
-        ]);
-        assert_eq!(
-            picture.filter((216, 384)),
-            "split=3[base][s0][s1];\
-             [base]scale=216:384,drawbox=x=0:y=0:w=216:h=384:color=0x111114:t=fill[c0];\
-             [s0]crop=1920:1080:0:0,scale=216:384:flags=bilinear,boxblur=10:1,eq=brightness=-0.15[p0];\
-             [c0][p0]overlay=0:0[c1];\
-             [s1]crop=390:220:1500:40,scale=216:96:flags=bilinear,format=yuva420p,\
-             geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='255*lte(hypot(X-W/2,Y-H/2),W/2)'[p1];\
-             [c1][p1]overlay=0:96"
-        );
-        assert!(
-            Picture::Composed(Vec::new())
-                .filter((2, 2))
-                .starts_with("scale=2:2:force")
-        );
+    fn small_copies_average_blocks() {
+        let (w, h) = (40, 20);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 20..w {
+                let at = ((y * w + x) * 4) as usize;
+                bgra[at..at + 4].copy_from_slice(&[200, 100, 50, 255]);
+            }
+        }
+        let small = shrink(&bgra, w, h);
+        assert_eq!(small.as_bytes(0).unwrap(), &[0, 0, 0, 0, 200, 100, 50, 255]);
     }
 }

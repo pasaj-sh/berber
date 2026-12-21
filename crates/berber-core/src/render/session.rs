@@ -1,8 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::ass;
 use super::captions::{self, Cue, CueWord, Stitch, millis};
-use super::edit::{Edit, MAX_Y, MIN_Y, Place, Size};
+use super::edit::{Edit, Look, MAX_Y, MIN_Y, Place, Section, Size};
+use crate::framing::{CropBox, Layout};
 use crate::moments::Ranges;
 use crate::transcript::{self, Segment, Word};
 use crate::{Error, Paths, Result};
@@ -11,6 +12,8 @@ use crate::{Error, Paths, Result};
 pub const UNSURE_PROB: f64 = 0.4;
 pub const MIN_CUE_S: f64 = 0.2;
 pub const MIN_PART_S: f64 = 1.0;
+/// The shortest a stretch framed its own way can get.
+pub const MIN_LOOK_S: f64 = 0.5;
 /// How far a moved cut edge reaches for the nearest word boundary.
 pub const SNAP_S: f64 = 0.4;
 /// Leeway for times that were rounded.
@@ -615,8 +618,24 @@ impl Session {
                 }
             }
         }
+        let sections: Vec<Section> = std::mem::take(&mut self.edit.sections)
+            .into_iter()
+            .filter_map(|mut section| {
+                let p = part_at(&old, section.at);
+                let ((from, _, at), &(start, end, now)) = (old[p], new.get(p)?);
+                let moved = section.at + from - at - start + now;
+                section.at = millis(moved.clamp(now, now + end - start));
+                Some(section)
+            })
+            .collect();
         self.edit.ranges = ranges;
         let duration = self.duration();
+        for section in sections {
+            let last = self.edit.sections.last().map_or(0.0, |s| s.at);
+            if section.at - last >= MIN_LOOK_S && duration - section.at >= MIN_LOOK_S {
+                self.edit.sections.push(section);
+            }
+        }
         tidy(&mut cues, duration);
         self.edit.captions.cues = cues;
         if let Some(chat) = &mut self.edit.chat
@@ -630,6 +649,67 @@ impl Session {
         check(&self.edit, self.source_duration)
     }
 
+    pub fn looks(&self) -> Vec<(f64, Look)> {
+        self.edit.looks()
+    }
+
+    pub fn look_end(&self, index: usize) -> f64 {
+        self.edit
+            .sections
+            .get(index)
+            .map_or(self.duration(), |s| s.at)
+    }
+
+    pub fn set_look(&mut self, index: usize, look: Look) -> bool {
+        let current = match index {
+            0 => self.edit.look(),
+            i => match self.edit.sections.get(i - 1) {
+                Some(section) => section.look,
+                None => return false,
+            },
+        };
+        if current == look {
+            return false;
+        }
+        match index {
+            0 => self.edit.set_look(look),
+            i => self.edit.sections[i - 1].look = look,
+        }
+        true
+    }
+
+    /// Frames the short from `at` on apart from what comes before, starting as a copy of it.
+    /// Neither side may get shorter than [`MIN_LOOK_S`].
+    pub fn split_look(&mut self, at: f64) -> bool {
+        let at = millis(at);
+        let index = self.edit.look_index(at);
+        let start = self.looks()[index].0;
+        if at - start < MIN_LOOK_S || self.look_end(index) - at < MIN_LOOK_S {
+            return false;
+        }
+        let look = self.looks()[index].1;
+        self.edit.sections.insert(index, Section { at, look });
+        true
+    }
+
+    /// Lets the look before `index` run on over its stretch.
+    pub fn remove_look(&mut self, index: usize) -> bool {
+        if index == 0 || index > self.edit.sections.len() {
+            return false;
+        }
+        self.edit.sections.remove(index - 1);
+        true
+    }
+
+    pub fn use_crops(
+        &mut self,
+        layout: Layout,
+        face: Option<CropBox>,
+        screen: Option<CropBox>,
+    ) -> bool {
+        self.edit.use_crops(layout, face, screen)
+    }
+
     /// The edit as it is written: cues whose words were all deleted are left out.
     pub fn cleaned(&self) -> Edit {
         let mut edit = self.edit.clone();
@@ -641,6 +721,44 @@ impl Session {
         self.validate()?;
         self.cleaned().write(path)
     }
+}
+
+/// An edit file as it was before a change made to many shorts at once.
+pub struct Kept {
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+}
+
+/// Puts `face` and `screen` in every look framed as `layout` of the shorts at `positions`;
+/// returns the files it changed as they were.
+pub fn use_crops_in(
+    paths: &Paths,
+    stream_id: i64,
+    positions: &[i64],
+    layout: Layout,
+    face: Option<CropBox>,
+    screen: Option<CropBox>,
+) -> Result<Vec<Kept>> {
+    let mut kept = Vec::new();
+    for &position in positions {
+        let path = paths.edit_path(stream_id, position);
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let mut edit = Edit::read(&path)?;
+        if edit.use_crops(layout, face, screen) {
+            edit.write(&path)?;
+            kept.push(Kept { path, bytes });
+        }
+    }
+    Ok(kept)
+}
+
+pub fn put_back(kept: &[Kept]) -> Result<()> {
+    for file in kept {
+        std::fs::write(&file.path, &file.bytes).map_err(Error::io(&file.path))?;
+    }
+    Ok(())
 }
 
 /// Every part of the cut inside the source and apart from the others, every cue inside the
@@ -694,6 +812,22 @@ pub fn check(edit: &Edit, source_duration: Option<f64>) -> Result<()> {
         }
         if cue.emphasis.is_some_and(|i| i >= cue.words.len()) {
             return invalid(format!("caption {n} lights up a word it does not have"));
+        }
+    }
+    let mut previous = 0.0;
+    for (i, section) in edit.sections.iter().enumerate() {
+        if !section.at.is_finite() || section.at <= previous || section.at >= duration {
+            return invalid(format!("framing {} starts at {}", i + 2, section.at));
+        }
+        previous = section.at;
+    }
+    for (i, (_, look)) in edit.looks().iter().enumerate() {
+        if [look.face, look.screen]
+            .iter()
+            .flatten()
+            .any(|c| c.w < 2 || c.h < 2)
+        {
+            return invalid(format!("framing {} shows an empty crop", i + 1));
         }
     }
     ass::color(&edit.captions.style.accent)?;
@@ -945,6 +1079,106 @@ mod tests {
             Size::Small,
             "only the place was its own"
         );
+    }
+
+    fn game_look() -> Look {
+        Look {
+            layout: Layout::Game,
+            screen: Some(CropBox {
+                x: 656,
+                y: 0,
+                w: 608,
+                h: 1080,
+            }),
+            face: Some(CropBox {
+                x: 1500,
+                y: 40,
+                w: 220,
+                h: 220,
+            }),
+            placement: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_short_can_be_framed_in_stretches() {
+        let mut session = session();
+        let duration = session.duration();
+        assert!(!session.split_look(0.2), "too close to the start");
+        assert!(session.split_look(4.0));
+        assert_eq!(session.looks().len(), 2);
+        assert_eq!(
+            session.looks()[1].1,
+            session.looks()[0].1,
+            "starts as a copy"
+        );
+        assert!(session.set_look(1, game_look()));
+        assert!(!session.set_look(1, game_look()));
+        assert!(!session.split_look(4.2), "too close to the last one");
+        assert!(session.split_look(6.0));
+        assert_eq!(
+            session.looks()[2].1,
+            game_look(),
+            "copies the one it splits"
+        );
+        assert_eq!(session.look_end(1), 6.0);
+        assert_eq!(session.look_end(2), duration);
+        session.validate().unwrap();
+
+        assert!(session.remove_look(1));
+        assert_eq!(session.looks()[1], (6.0, game_look()));
+        assert!(!session.remove_look(0));
+        assert!(!session.remove_look(5));
+
+        let json = serde_json::to_string(session.edit()).unwrap();
+        let back: Edit = serde_json::from_str(&json).unwrap();
+        assert_eq!(&back, session.edit());
+    }
+
+    #[test]
+    fn stretches_follow_a_trim() {
+        let mut session = session();
+        assert!(session.split_look(4.0));
+        let start = session.edit().ranges[0].0;
+        assert!(session.trim(0, Edge::Start, start + 2.0));
+        let at = session.looks()[1].0;
+        assert!(at < 4.0 && at > 1.0, "{at}");
+        session.validate().unwrap();
+    }
+
+    #[test]
+    fn bad_stretches_are_refused() {
+        let mut session = session();
+        assert!(session.split_look(4.0));
+        let mut edit = session.edit().clone();
+        edit.sections[0].at = edit.duration() + 1.0;
+        assert!(check(&edit, None).is_err());
+        let mut edit = session.edit().clone();
+        edit.sections[0].look.face = Some(CropBox {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        });
+        edit.sections[0].look.layout = Layout::Face;
+        assert!(check(&edit, None).is_err());
+    }
+
+    #[test]
+    fn crops_go_to_every_look_of_the_layout() {
+        let mut session = session();
+        assert!(session.split_look(4.0));
+        assert!(session.set_look(1, game_look()));
+        let face = CropBox {
+            x: 100,
+            y: 100,
+            w: 300,
+            h: 300,
+        };
+        assert!(session.use_crops(Layout::Game, Some(face), None));
+        assert_eq!(session.looks()[1].1.face, Some(face));
+        assert_ne!(session.looks()[0].1.face, Some(face), "another layout");
+        assert!(!session.use_crops(Layout::Game, Some(face), None));
     }
 
     #[test]

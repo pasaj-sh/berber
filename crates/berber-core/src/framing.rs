@@ -247,6 +247,16 @@ impl Framing {
         }
     }
 
+    /// Moments of the source where the short seemed to change from one scene to another:
+    /// halfway between two samples that saw different ones.
+    pub fn changes(&self) -> Vec<f64> {
+        self.scenes
+            .windows(2)
+            .filter(|pair| pair[0].scene != pair[1].scene)
+            .map(|pair| (pair[0].at + pair[1].at) / 2.0)
+            .collect()
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
         transcript::read_json(path)
     }

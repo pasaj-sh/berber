@@ -158,6 +158,16 @@ fn open_parts(dir: &Path, profile: Profile, stream: &Found) -> Result<Parts> {
     Parts::open(dir, &recipe)
 }
 
+/// What the short with `ranges` was seen to show, when its own frames were looked at.
+pub fn short_framing(paths: &crate::Paths, stream_id: i64, ranges: &Ranges) -> Option<Found> {
+    let path = paths
+        .framing_parts_dir(stream_id)
+        .join(format!("{}.json", key(ranges)));
+    Found::read(&path)
+        .ok()
+        .filter(|found| found.version == framing::VERSION)
+}
+
 fn key(ranges: &Ranges) -> String {
     let ranges = serde_json::to_string(ranges).expect("numbers serialize");
     parts::fingerprint(&[&ranges])

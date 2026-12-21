@@ -112,17 +112,14 @@ pub fn filter_path(path: &Path) -> String {
 /// What the render writes besides the video, next to the edit.
 pub fn write_overlays(
     edit: &Edit,
-    composition: &compose::Composition,
+    looks: &[(f64, compose::Composition)],
     dir: &Path,
 ) -> Result<graph::Overlays> {
     let write = |name: &str, data: &[u8]| {
         let path = dir.join(name);
         fs::write(&path, data).map_err(Error::io(&path))
     };
-    write(
-        graph::ASS_FILE,
-        ass::subtitles(edit, composition)?.as_bytes(),
-    )?;
+    write(graph::ASS_FILE, ass::subtitles(edit, looks)?.as_bytes())?;
     let bubble = match &edit.chat {
         Some(chat) => {
             let png = images::bubble(chat, edit.censor)?;
@@ -131,7 +128,7 @@ pub fn write_overlays(
         }
         None => None,
     };
-    if composition.round.is_some() {
+    if looks.iter().any(|(_, c)| c.round.is_some()) {
         write(
             graph::MASK_FILE,
             &images::round_mask(compose::ROUND_CAM)?.data,
@@ -234,8 +231,8 @@ mod tests {
             &Settings::default(),
         );
         edit.layout = Layout::Game;
-        let composition = compose::compose(&edit, 1920, 1080);
-        let overlays = write_overlays(&edit, &composition, dir.path()).unwrap();
+        let looks = compose::looks(&edit, 1920, 1080);
+        let overlays = write_overlays(&edit, &looks, dir.path()).unwrap();
         assert_eq!(overlays.bubble.map(|(w, _)| w), Some(960));
         for name in [
             graph::ASS_FILE,
@@ -249,6 +246,6 @@ mod tests {
             path: dir.path().join("missing.png"),
             corner: edit::Corner::TopLeft,
         });
-        assert!(write_overlays(&edit, &composition, dir.path()).is_err());
+        assert!(write_overlays(&edit, &looks, dir.path()).is_err());
     }
 }

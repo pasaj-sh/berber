@@ -150,6 +150,10 @@ impl Berber {
         self.navigate(Screen::Editor, window, cx);
     }
 
+    pub fn show_framing(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| editor.show_framing(cx));
+    }
+
     pub fn process(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.processing
             .update(cx, |processing, cx| processing.open(id, cx));

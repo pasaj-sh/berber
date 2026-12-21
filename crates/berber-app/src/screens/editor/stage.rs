@@ -2,13 +2,16 @@ use berber_core::censor;
 use berber_core::framing::CropBox;
 use berber_core::render::ass::{self, LEAD_S};
 use berber_core::render::compose::{self, Composition, HEIGHT, WIDTH};
-use berber_core::render::edit::{Highlight, Place};
+use berber_core::render::edit::{Highlight, Place, Spot};
 use gpui::{
     AnyElement, App, CursorStyle, DispatchPhase, Entity, FontWeight, HighlightStyle, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, StyledText, canvas, div, prelude::*, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, StyledText, Window, canvas, div,
+    prelude::*, px,
 };
 
-use super::{EditorScreen, Group, font_family, hex};
+use super::framing::{SAFE_MARGIN, Which, spot_rect};
+use super::guides::{Guide, Lines, Rect, snap_rise};
+use super::{EditorScreen, Group, Tab, font_family, hex};
 use crate::player::{Piece, Player};
 use crate::theme::{self, c};
 
@@ -23,6 +26,175 @@ pub(super) enum Grab {
         pointer: Pixels,
         height: Pixels,
     },
+    /// The camera or the screen moved or resized on the frame: `scale` frame pixels to a
+    /// pixel of the preview.
+    Spot {
+        which: Which,
+        resize: bool,
+        pointer: Point<Pixels>,
+        from: Spot,
+        scale: f32,
+    },
+    /// The camera's or the screen's box moved or resized on the source: `scale` source
+    /// pixels to a pixel on screen, and the shape it keeps, if any.
+    Crop {
+        which: Which,
+        resize: bool,
+        pointer: Point<Pixels>,
+        from: CropBox,
+        scale: f32,
+        aspect: Option<f64>,
+    },
+}
+
+pub(super) struct Shown {
+    pub rect: Rect,
+    pub guides: Vec<Guide>,
+    /// In source pixels on the source view, rather than on the frame.
+    pub on_source: bool,
+}
+
+/// How near, in screen pixels, a dragged thing jumps to a guide.
+const SNAP_REACH: f64 = 8.0;
+const GUIDE: u32 = 0xFF3DDC;
+const RULER: f32 = 10.0;
+/// Frame pixels between ruler ticks; every fifth is longer.
+const TICK: u32 = 100;
+
+fn player_looks(looks: &[(f64, Composition)]) -> Vec<(f64, Vec<Piece>)> {
+    looks.iter().map(|(at, c)| (*at, pieces(c))).collect()
+}
+
+pub(super) fn placed(composition: &Composition, which: Which) -> Option<Spot> {
+    let part = match which {
+        Which::Face => composition
+            .round
+            .as_ref()
+            .or(composition.parts.iter().find(|p| p.camera)),
+        Which::Screen => composition.parts.iter().find(|p| !p.camera),
+    }?;
+    Some(Spot {
+        x: part.x,
+        y: part.y,
+        w: part.w,
+        h: part.h,
+    })
+}
+
+/// Lines across the frame where a dragged thing snapped, `scale` screen pixels to a frame pixel.
+pub(super) fn guide_lines(guides: &[Guide], scale: f32) -> Vec<AnyElement> {
+    guides
+        .iter()
+        .map(|g| {
+            let at = px(g.at as f32 * scale);
+            let line = div().absolute().bg(c(GUIDE));
+            if g.vertical {
+                line.top_0().bottom_0().left(at).w(px(1.))
+            } else {
+                line.left_0().right_0().top(at).h(px(1.))
+            }
+            .into_any_element()
+        })
+        .collect()
+}
+
+/// Rulers in frame pixels along the top and left edges, marking where `dragged` sits.
+fn rulers(scale: f32, width: Pixels, height: Pixels, dragged: Option<Rect>) -> Vec<AnyElement> {
+    let ruler = |across: bool| {
+        let (side, length) = if across {
+            (WIDTH, width)
+        } else {
+            (HEIGHT, height)
+        };
+        let bar = div().absolute().left_0().top_0().bg(theme::ca(0x000000B0));
+        let bar = if across {
+            bar.w(length).h(px(RULER))
+        } else {
+            bar.h(length).w(px(RULER))
+        };
+        let ticks = (0..=side).step_by(TICK as usize).map(move |v| {
+            let at = px(v as f32 * scale);
+            let long = v % (TICK * 5) == 0;
+            let size = px(if long { 6. } else { 3. });
+            let tick = div().absolute().bg(theme::ca(0xFFFFFF99));
+            if across {
+                tick.left(at).bottom_0().w(px(1.)).h(size)
+            } else {
+                tick.top(at).right_0().h(px(1.)).w(size)
+            }
+        });
+        let marks = dragged.into_iter().flat_map(move |r| {
+            let points = if across {
+                [r.x, r.x + r.w / 2.0, r.x + r.w]
+            } else {
+                [r.y, r.y + r.h / 2.0, r.y + r.h]
+            };
+            points.map(|p| {
+                let at = px(p as f32 * scale);
+                let mark = div().absolute().bg(c(GUIDE));
+                if across {
+                    mark.left(at).top_0().w(px(1.)).h(px(RULER))
+                } else {
+                    mark.top(at).left_0().h(px(1.)).w(px(RULER))
+                }
+            })
+        });
+        bar.children(ticks).children(marks).into_any_element()
+    };
+    vec![ruler(true), ruler(false)]
+}
+
+fn spots(editor: &Entity<EditorScreen>, composition: &Composition, scale: f32) -> Vec<AnyElement> {
+    [Which::Screen, Which::Face]
+        .into_iter()
+        .filter_map(|which| {
+            let spot = placed(composition, which)?;
+            let round = which == Which::Face && composition.round.is_some();
+            let color = which.color();
+            let grab = |resize: bool| {
+                let weak = editor.downgrade();
+                move |event: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    let grab = Grab::Spot {
+                        which,
+                        resize,
+                        pointer: event.position,
+                        from: spot,
+                        scale: 1.0 / scale,
+                    };
+                    weak.update(cx, |this, cx| this.begin_grab(grab, cx)).ok();
+                }
+            };
+            Some(
+                div()
+                    .id(("spot", which as u64))
+                    .absolute()
+                    .left(px(spot.x as f32 * scale))
+                    .top(px(spot.y as f32 * scale))
+                    .w(px(spot.w as f32 * scale))
+                    .h(px(spot.h as f32 * scale))
+                    .border_2()
+                    .border_color(theme::ca(color << 8 | 0xAA))
+                    .when(round, |d| d.rounded_full())
+                    .cursor(CursorStyle::OpenHand)
+                    .on_mouse_down(MouseButton::Left, grab(false))
+                    .child(
+                        div()
+                            .id(("spot-size", which as u64))
+                            .absolute()
+                            .right(px(-5.))
+                            .bottom(px(-5.))
+                            .size(px(10.))
+                            .bg(c(0xFFFFFF))
+                            .border_2()
+                            .border_color(c(color))
+                            .cursor(CursorStyle::ResizeUpLeftDownRight)
+                            .on_mouse_down(MouseButton::Left, grab(true)),
+                    )
+                    .into_any_element(),
+            )
+        })
+        .collect()
 }
 
 pub(super) fn pieces(composition: &Composition) -> Vec<Piece> {
@@ -59,20 +231,19 @@ impl EditorScreen {
     pub(super) fn reframe(&mut self, cx: &mut gpui::Context<Self>) {
         let Some(session) = &self.session else { return };
         let (width, height) = self.video;
-        let composition = compose::compose(session.edit(), width, height);
-        if self.composition.as_ref() == Some(&composition) {
+        let looks = compose::looks(session.edit(), width, height);
+        if looks == self.looks {
             return;
         }
-        let moved = self
-            .composition
-            .as_ref()
-            .is_some_and(|old| pieces(old) != pieces(&composition));
-        if moved {
-            let pieces = pieces(&composition);
-            self.player
-                .update(cx, |player: &mut Player, cx| player.set_pieces(pieces, cx));
-        }
-        self.composition = Some(composition);
+        self.looks = looks;
+        let looks = player_looks(&self.looks);
+        self.player
+            .update(cx, |player: &mut Player, cx| player.set_looks(looks, cx));
+    }
+
+    pub(super) fn composition_at(&self, at: f64) -> Option<&Composition> {
+        let index = self.session.as_ref()?.edit().look_index(at);
+        self.looks.get(index).map(|(_, c)| c)
     }
 
     /// While paused, moves to the selected cue when the preview is not showing it.
@@ -94,17 +265,48 @@ impl EditorScreen {
         }
     }
 
-    fn begin_grab(&mut self, grab: Grab, cx: &mut gpui::Context<Self>) {
+    pub(super) fn begin_grab(&mut self, grab: Grab, cx: &mut gpui::Context<Self>) {
         self.player.update(cx, |player, cx| player.pause(cx));
-        let Grab::Cue { index, .. } = grab;
-        self.selected = Some(index);
-        self.list_scroll.scroll_to_item(index);
+        if let Grab::Cue { index, .. } = grab {
+            self.selected = Some(index);
+            self.list_scroll.scroll_to_item(index);
+        }
         self.last_group = None;
         self.grab = Some(grab);
         cx.notify();
     }
 
-    fn grab_to(&mut self, y: Pixels, cx: &mut gpui::Context<Self>) {
+    fn grab_to(&mut self, at: Point<Pixels>, free: bool, cx: &mut gpui::Context<Self>) {
+        match self.grab {
+            Some(Grab::Spot {
+                which,
+                resize,
+                pointer,
+                from,
+                scale,
+            }) => {
+                let dx = f64::from(f32::from(at.x - pointer.x) * scale);
+                let dy = f64::from(f32::from(at.y - pointer.y) * scale);
+                let reach = (!free).then(|| SNAP_REACH * f64::from(scale));
+                self.move_spot(which, resize, from, (dx, dy), reach, cx);
+                return;
+            }
+            Some(Grab::Crop {
+                which,
+                resize,
+                pointer,
+                from,
+                scale,
+                aspect,
+            }) => {
+                let dx = f64::from(f32::from(at.x - pointer.x) * scale);
+                let dy = f64::from(f32::from(at.y - pointer.y) * scale);
+                let reach = (!free).then(|| SNAP_REACH * f64::from(scale));
+                self.move_crop(which, resize, from, (dx, dy), aspect, reach, cx);
+                return;
+            }
+            _ => {}
+        }
         let Some(Grab::Cue {
             index,
             own,
@@ -115,7 +317,39 @@ impl EditorScreen {
         else {
             return;
         };
-        let share = from + f64::from((y - pointer) / height);
+        let mut share = from + f64::from((at.y - pointer) / height);
+        let Some(session) = &self.session else { return };
+        let tall = f64::from(ass::font_size(session.size_of(index))) * 1.15;
+        let frame = f64::from(HEIGHT);
+        let mut rect = Rect {
+            x: 60.0,
+            y: share * frame - tall / 2.0,
+            w: f64::from(WIDTH) - 120.0,
+            h: tall,
+        };
+        let mut guides = Vec::new();
+        if !free {
+            let now = self.player.read(cx).now();
+            let others: Vec<Rect> = self
+                .composition_at(now)
+                .map(|c| {
+                    [Which::Face, Which::Screen]
+                        .into_iter()
+                        .filter_map(|w| placed(c, w))
+                        .map(|s| spot_rect(&s))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let lines = Lines::new(f64::from(WIDTH), frame, SAFE_MARGIN, &others);
+            let reach = SNAP_REACH * frame / f64::from(f32::from(height));
+            (rect, guides) = snap_rise(rect, &lines, reach);
+            share = (rect.y + tall / 2.0) / frame;
+        }
+        self.shown = Some(Shown {
+            rect,
+            guides,
+            on_source: false,
+        });
         let place = Place::Free(share);
         self.change(Some(Group::Move(index)), cx, |s| {
             if own {
@@ -129,6 +363,7 @@ impl EditorScreen {
     fn end_grab(&mut self, cx: &mut gpui::Context<Self>) {
         if self.grab.take().is_some() {
             self.last_group = None;
+            self.shown = None;
             cx.notify();
         }
     }
@@ -143,14 +378,17 @@ impl EditorScreen {
         cx: &App,
     ) -> AnyElement {
         let this = editor.read(cx);
-        let (Some(session), Some(composition)) = (&this.session, &this.composition) else {
+        let (Some(session), Some(composition)) = (&this.session, this.composition_at(now)) else {
             return div().into_any_element();
         };
         let edit = session.edit();
         let scale = f32::from(width) / WIDTH as f32;
         let height = width * (HEIGHT as f32 / WIDTH as f32);
         let captions = &edit.captions;
-        let grabbed = this.grab.map(|Grab::Cue { index, .. }| index);
+        let grabbed = match this.grab {
+            Some(Grab::Cue { index, .. }) => Some(index),
+            _ => None,
+        };
         let active = session
             .cues()
             .iter()
@@ -169,8 +407,9 @@ impl EditorScreen {
                         let moved = weak.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                             if phase == DispatchPhase::Bubble {
+                                let free = event.modifiers.secondary(cx);
                                 moved
-                                    .update(cx, |this, cx| this.grab_to(event.position.y, cx))
+                                    .update(cx, |this, cx| this.grab_to(event.position, free, cx))
                                     .ok();
                             }
                         });
@@ -199,6 +438,10 @@ impl EditorScreen {
                     .border(px(ring.max(1.)))
                     .border_color(c(0xFFFFFF)),
             );
+        }
+
+        if this.tab == Tab::Framing {
+            layer = layer.children(spots(editor, composition, scale));
         }
 
         if let Some(hook) = edit.hook.as_ref().filter(|h| now < h.seconds) {
@@ -263,6 +506,14 @@ impl EditorScreen {
                             .child(censor::shown(&chat.text, edit.censor)),
                     ),
             );
+        }
+
+        let marks = this.shown.as_ref().filter(|s| !s.on_source);
+        if let Some(marks) = marks {
+            layer = layer.children(guide_lines(&marks.guides, scale));
+        }
+        if this.tab == Tab::Framing || grabbed.is_some() {
+            layer = layer.children(rulers(scale, width, height, marks.map(|m| m.rect)));
         }
 
         let Some(index) = shown else {

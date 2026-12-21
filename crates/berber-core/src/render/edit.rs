@@ -31,6 +31,12 @@ pub struct Edit {
     /// The part of the picture showing the streamer, in pixels of the source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face: Option<CropBox>,
+    #[serde(default, skip_serializing_if = "Placement::is_empty")]
+    pub placement: Placement,
+    /// Later stretches of the short framed another way, in order; the fields above frame it
+    /// until the first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<Section>,
     pub captions: Captions,
     /// A line of text at the top for the first seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,6 +50,49 @@ pub struct Edit {
     pub end_card: Option<EndCard>,
     /// Mask swear words in every text on screen.
     pub censor: bool,
+}
+
+/// A rectangle of the 1080x1920 frame, in its pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spot {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Where the camera and the screen go on the frame instead of where the layout puts them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<Spot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Spot>,
+}
+
+impl Placement {
+    pub fn is_empty(&self) -> bool {
+        self.camera.is_none() && self.screen.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Look {
+    pub layout: Layout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<CropBox>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<CropBox>,
+    #[serde(default, skip_serializing_if = "Placement::is_empty")]
+    pub placement: Placement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Section {
+    /// Where it starts on the short's clock; it lasts until the next one.
+    pub at: f64,
+    #[serde(flatten)]
+    pub look: Look,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -215,6 +264,63 @@ impl Edit {
     pub fn duration(&self) -> f64 {
         Stitch::new(&self.ranges).duration()
     }
+
+    pub fn look(&self) -> Look {
+        Look {
+            layout: self.layout,
+            screen: self.screen,
+            face: self.face,
+            placement: self.placement,
+        }
+    }
+
+    pub fn set_look(&mut self, look: Look) {
+        self.layout = look.layout;
+        self.screen = look.screen;
+        self.face = look.face;
+        self.placement = look.placement;
+    }
+
+    /// Every look with where it starts, the first at 0.
+    pub fn looks(&self) -> Vec<(f64, Look)> {
+        std::iter::once((0.0, self.look()))
+            .chain(self.sections.iter().map(|s| (s.at, s.look)))
+            .collect()
+    }
+
+    /// Puts `face` and `screen` in every look framed as `layout` that shows them.
+    pub fn use_crops(
+        &mut self,
+        layout: Layout,
+        face: Option<CropBox>,
+        screen: Option<CropBox>,
+    ) -> bool {
+        let mut changed = false;
+        let mut set = |look: &mut Look| {
+            if look.layout != layout {
+                return;
+            }
+            let before = *look;
+            if look.face.is_some() && face.is_some() {
+                look.face = face;
+            }
+            if look.screen.is_some() && screen.is_some() {
+                look.screen = screen;
+            }
+            changed |= *look != before;
+        };
+        let mut first = self.look();
+        set(&mut first);
+        self.set_look(first);
+        for section in &mut self.sections {
+            set(&mut section.look);
+        }
+        changed
+    }
+
+    pub fn look_index(&self, at: f64) -> usize {
+        self.sections.iter().filter(|s| s.at <= at).count()
+    }
 }
 
 /// How long a chat bubble stays: long enough to read, at most 9 seconds.
@@ -238,22 +344,9 @@ pub fn layout(short: &Short, framing: &Framing, profile: Profile) -> Layout {
         .unwrap_or_else(|| framing.default_layout(profile))
 }
 
-/// What a short starts as, from what its own frames show (`framing`): its layout, the part of
-/// the screen where most happens, the captions from the transcript in the settings' style,
-/// the chat message it answers, and the settings' logo and end card.
-pub fn generate(
-    short: &Short,
-    source: &Path,
-    framing: &Framing,
-    seen: &Seen,
-    segments: &[Segment],
-    settings: &Settings,
-) -> Edit {
-    let stitch = Stitch::new(&short.ranges);
-    let words = captions::glue(stitch.words(segments));
+pub fn framed(layout: Layout, framing: &Framing, seen: &Seen) -> Look {
     let video = framing.video;
     let cam = framing.cam;
-    let layout = layout(short, framing, settings.profile);
     let usual = match layout {
         Layout::Game => CropBox::fit(
             0.0,
@@ -292,6 +385,30 @@ pub fn generate(
         }
         _ => cam.crop,
     });
+    Look {
+        layout,
+        screen: (layout != Layout::Face).then_some(screen),
+        face: if layout == Layout::Screen { None } else { face },
+        placement: Placement::default(),
+    }
+}
+
+/// What a short starts as, from what its own frames show (`framing`): its layout, the part of
+/// the screen where most happens, the captions from the transcript in the settings' style,
+/// the chat message it answers, and the settings' logo and end card.
+pub fn generate(
+    short: &Short,
+    source: &Path,
+    framing: &Framing,
+    seen: &Seen,
+    segments: &[Segment],
+    settings: &Settings,
+) -> Edit {
+    let stitch = Stitch::new(&short.ranges);
+    let words = captions::glue(stitch.words(segments));
+    let cam = framing.cam;
+    let layout = layout(short, framing, settings.profile);
+    let look = framed(layout, framing, seen);
     let position = match layout {
         Layout::FaceScreen => Position::Middle,
         Layout::Face if cam.is_some_and(|c| c.kind == CamKind::Full) => Position::Middle,
@@ -310,8 +427,10 @@ pub fn generate(
         source: source.to_path_buf(),
         ranges: short.ranges.clone(),
         layout,
-        screen: (layout != Layout::Face).then_some(screen),
-        face: if layout == Layout::Screen { None } else { face },
+        screen: look.screen,
+        face: look.face,
+        placement: Placement::default(),
+        sections: Vec::new(),
         captions: Captions {
             position,
             y: None,

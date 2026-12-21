@@ -31,7 +31,7 @@ pub use ask::{Connect, Spend};
 pub(crate) use audio::AUDIO_BYTES_PER_SECOND;
 pub use audio::Audio;
 pub use chat::Chat;
-pub use framing::Framing;
+pub use framing::{Framing, short_framing};
 pub use layout::Layouts;
 pub use metadata::Metadata;
 pub use moments::Moments;

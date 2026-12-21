@@ -15,8 +15,8 @@ use gpui::{
     Pixels, RenderImage, Task, Window, canvas, div, img, prelude::*, px, relative,
 };
 
+pub use decoder::locate;
 use decoder::{Decoder, Picture, Request, VideoInfo};
-pub use decoder::{Piece, locate};
 
 use crate::components::button::{Button, Kind};
 use crate::format::seconds;
@@ -63,8 +63,32 @@ pub enum Media {
     Rendered(PathBuf),
     /// The stream's video, played across the short's ranges.
     Source(PathBuf),
-    Framed(PathBuf, Vec<Piece>),
+    /// The stream's video across the short's ranges, put together from pieces; each set of
+    /// pieces from where it starts on the short's clock.
+    Framed(PathBuf, Vec<(f64, Vec<Piece>)>),
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Piece {
+    /// `(x, y, w, h)` in pixels of the source.
+    pub crop: (u32, u32, u32, u32),
+    /// `(x, y, w, h)` as shares of the frame's width and height.
+    pub at: (f64, f64, f64, f64),
+    pub blur: bool,
+    pub round: bool,
+}
+
+struct RoundCut {
+    /// The picture it was cut from, by address.
+    from: usize,
+    crop: (u32, u32, u32, u32),
+    image: Arc<RenderImage>,
+}
+
+/// The longest sides a source is decoded at when pieces of it are drawn; pieces are cut out
+/// of it while drawing, so moving them never restarts ffmpeg.
+const FRAMED_MAX: (f64, f64) = (1280.0, 720.0);
+const RESIZE_SETTLE: Duration = Duration::from_millis(150);
 
 /// Drawn over the picture: given where the timeline is, whether it is playing and how wide the
 /// picture is.
@@ -90,6 +114,13 @@ pub struct Player {
     path: Option<PathBuf>,
     info: Option<VideoInfo>,
     picture: Picture,
+    /// Draws the looks' pieces cut from the whole source picture.
+    framed: bool,
+    /// A small copy of a recent picture, drawn stretched where the render blurs.
+    small: Option<Arc<RenderImage>>,
+    round: Option<RoundCut>,
+    /// A size the picture should be decoded at, and since when.
+    resizing: Option<((u32, u32), Instant)>,
     /// Plays parts of a longer video rather than a whole one.
     ranged: bool,
     /// Says the source is shown because there is no render yet.
@@ -97,6 +128,8 @@ pub struct Player {
     compact: Option<(Pixels, Pixels)>,
     overlay: Option<Overlay>,
     segments: Vec<Segment>,
+    ranges: Vec<(f64, f64)>,
+    looks: Vec<(f64, Vec<Piece>)>,
     /// Where the short's parts meet, as shares of the timeline.
     cuts: Vec<f64>,
     total: f64,
@@ -133,6 +166,13 @@ struct Stats {
     worst_drift_ms: f64,
 }
 
+fn framed_size(info: &VideoInfo) -> (u32, u32) {
+    let (w, h) = (f64::from(info.width), f64::from(info.height));
+    let scale = (FRAMED_MAX.0 / w).min(FRAMED_MAX.1 / h).min(1.0);
+    let even = |v: f64| ((v * scale / 2.0).round() as u32 * 2).max(2);
+    (even(w), even(h))
+}
+
 impl Player {
     pub fn new(ffmpeg: PathBuf, ffprobe: PathBuf) -> Self {
         let debug = debugging();
@@ -142,11 +182,17 @@ impl Player {
             path: None,
             info: None,
             picture: Picture::Fill,
+            framed: false,
+            small: None,
+            round: None,
+            resizing: None,
             ranged: false,
             source_note: false,
             compact: None,
             overlay: None,
             segments: Vec::new(),
+            ranges: Vec::new(),
+            looks: Vec::new(),
             cuts: Vec::new(),
             total: 0.0,
             open: None,
@@ -177,9 +223,13 @@ impl Player {
         let (path, picture, source_note) = match media {
             Media::Rendered(path) => (path, Picture::Fill, false),
             Media::Source(path) => (path, Picture::Letterbox, true),
-            Media::Framed(path, pieces) => (path, Picture::Composed(pieces), false),
+            Media::Framed(path, looks) => {
+                self.looks = looks;
+                (path, Picture::Fill, false)
+            }
         };
-        let letterbox = picture != Picture::Fill;
+        self.framed = !self.looks.is_empty();
+        let letterbox = picture != Picture::Fill || self.framed;
         let info = match decoder::probe(&self.ffprobe, &path) {
             Ok(info) => info,
             Err(e) => {
@@ -217,18 +267,17 @@ impl Player {
     }
 
     fn place(&mut self, ranges: &[(f64, f64)], duration: f64) {
+        self.ranges = ranges.to_vec();
         let lengths: Vec<f64> = ranges.iter().map(|(a, b)| (b - a).max(0.0)).collect();
         let parts: f64 = lengths.iter().sum();
         self.segments = if self.ranged {
             let mut offset = 0.0;
-            ranges
-                .iter()
-                .map(|&(start, end)| {
-                    let segment = Segment { offset, start, end };
-                    offset += end - start;
-                    segment
-                })
-                .collect()
+            let mut segments = Vec::new();
+            for &(start, end) in ranges {
+                segments.push(Segment { offset, start, end });
+                offset += end - start;
+            }
+            segments
         } else {
             vec![Segment {
                 offset: 0.0,
@@ -274,18 +323,16 @@ impl Player {
         self.compact = Some((reserve, width));
     }
 
-    pub fn set_pieces(&mut self, pieces: Vec<Piece>, cx: &mut Context<Self>) {
-        if !matches!(self.picture, Picture::Composed(_)) {
-            return;
+    pub fn set_looks(&mut self, looks: Vec<(f64, Vec<Piece>)>, cx: &mut Context<Self>) {
+        if self.framed && looks != self.looks {
+            self.looks = looks;
+            cx.notify();
         }
-        self.picture = Picture::Composed(pieces);
-        if self.path.is_some() {
-            let at = self.now();
-            self.open = None;
-            self.position = at;
-            self.reopen_at = Some(at);
-        }
-        cx.notify();
+    }
+
+    /// The whole source picture shown last, when pieces are cut from it.
+    pub fn frame(&self) -> Option<Arc<RenderImage>> {
+        self.framed.then(|| self.image.clone()).flatten()
     }
 
     pub fn set_overlay(&mut self, overlay: Option<Overlay>) {
@@ -302,6 +349,11 @@ impl Player {
         self.path = None;
         self.info = None;
         self.segments.clear();
+        self.looks.clear();
+        self.framed = false;
+        self.small = None;
+        self.round = None;
+        self.resizing = None;
         self.cuts.clear();
         self.total = 0.0;
         self.reopen_at = None;
@@ -398,9 +450,10 @@ impl Player {
             start,
             end: segment.end,
             size,
-            picture: &self.picture,
+            picture: self.picture,
             paused: !self.playing,
             volume: self.volume.clone(),
+            small: self.framed,
         };
         match Decoder::open(&self.ffmpeg, request) {
             Ok(decoder) => {
@@ -435,6 +488,11 @@ impl Player {
                 stats.second.drift_ms_max = stats.second.drift_ms_max.max(drift_ms.abs());
             }
             self.position = segment.offset + (frame.pts - segment.start);
+            if let Some(small) = frame.small
+                && let Some(old) = self.small.replace(small)
+            {
+                cx.drop_image(old, Some(window));
+            }
             // Free the previous picture's texture; GPUI drops it once no frame uses it.
             if let Some(old) = self.image.replace(frame.image) {
                 cx.drop_image(old, Some(window));
@@ -509,6 +567,183 @@ impl Player {
         };
         let height = height.round();
         ((height * 9. / 16.).round(), height)
+    }
+
+    /// Decodes the picture again once the window has kept a new size for a moment, without
+    /// touching the sound.
+    fn follow_size(&mut self, size: (u32, u32), window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else {
+            self.resizing = None;
+            return;
+        };
+        if open.size == size {
+            self.resizing = None;
+            return;
+        }
+        match self.resizing {
+            Some((wanted, since)) if wanted == size && since.elapsed() >= RESIZE_SETTLE => {}
+            Some((wanted, _)) if wanted == size => return,
+            _ => {
+                self.resizing = Some((size, Instant::now()));
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(RESIZE_SETTLE).await;
+                    this.update(cx, |_, cx| cx.notify()).ok();
+                })
+                .detach();
+                return;
+            }
+        }
+        self.resizing = None;
+        let (Some(path), Some(info), Some(open)) = (&self.path, &self.info, &mut self.open) else {
+            return;
+        };
+        let segment = &self.segments[open.segment];
+        let request = Request {
+            path,
+            info,
+            start: segment.start,
+            end: segment.end,
+            size,
+            picture: self.picture,
+            paused: !self.playing,
+            volume: self.volume.clone(),
+            small: self.framed,
+        };
+        match open.decoder.resize(&self.ffmpeg, request) {
+            Ok(()) => {
+                open.size = size;
+                open.first_frame = true;
+            }
+            Err(e) => {
+                eprintln!("could not play {}: {e:#}", path.display());
+                self.reopen_at = Some(self.now());
+                self.open = None;
+            }
+        }
+    }
+
+    fn draw_pieces(
+        &mut self,
+        width: Pixels,
+        height: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let (Some(image), Some(info)) = (self.image.clone(), &self.info) else {
+            return Vec::new();
+        };
+        let now = self.now();
+        let Some((_, pieces)) = self.looks.iter().rev().find(|(at, _)| *at <= now + 1e-6) else {
+            return Vec::new();
+        };
+        let (source_w, source_h) = (info.width as f32, info.height as f32);
+        let (width, height) = (f32::from(width), f32::from(height));
+        let mut drawn = Vec::new();
+        let mut round = None;
+        for piece in pieces.clone() {
+            let (cx0, cy0, cw, ch) = piece.crop;
+            let (x, y, w, h) = piece.at;
+            let (left, top) = (x as f32 * width, y as f32 * height);
+            let (pw, ph) = (w as f32 * width, h as f32 * height);
+            let place = div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(pw))
+                .h(px(ph))
+                .overflow_hidden();
+            if piece.round {
+                round = Some(piece.crop);
+                if let Some(cut) = self.cut_round(&image, piece.crop, window, cx) {
+                    drawn.push(
+                        place
+                            .child(
+                                img(cut)
+                                    .size_full()
+                                    .rounded_full()
+                                    .object_fit(ObjectFit::Fill),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                continue;
+            }
+            let (sx, sy) = (pw / cw.max(1) as f32, ph / ch.max(1) as f32);
+            let shown = match (&self.small, piece.blur) {
+                (Some(small), true) => small.clone(),
+                _ => image.clone(),
+            };
+            drawn.push(
+                place
+                    .child(
+                        img(shown)
+                            .absolute()
+                            .left(px(-(cx0 as f32) * sx))
+                            .top(px(-(cy0 as f32) * sy))
+                            .w(px(source_w * sx))
+                            .h(px(source_h * sy))
+                            .object_fit(ObjectFit::Fill),
+                    )
+                    .when(piece.blur, |d| {
+                        d.child(div().absolute().inset_0().bg(theme::ca(0x00000040)))
+                    })
+                    .into_any_element(),
+            );
+        }
+        if round.is_none()
+            && let Some(old) = self.round.take()
+        {
+            cx.drop_image(old.image, Some(window));
+        }
+        drawn
+    }
+
+    /// The round piece's crop copied out of `image`, kept until the picture or the crop
+    /// changes, since a drawn image cannot be clipped to a circle.
+    fn cut_round(
+        &mut self,
+        image: &Arc<RenderImage>,
+        crop: (u32, u32, u32, u32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<RenderImage>> {
+        let key = Arc::as_ptr(image) as usize;
+        if let Some(cut) = &self.round
+            && cut.from == key
+            && cut.crop == crop
+        {
+            return Some(cut.image.clone());
+        }
+        let info = self.info.as_ref()?;
+        let size = image.size(0);
+        let (fw, fh) = (size.width.0 as u32, size.height.0 as u32);
+        let (sx, sy) = (
+            fw as f64 / info.width as f64,
+            fh as f64 / info.height as f64,
+        );
+        let (x, y, w, h) = crop;
+        let x0 = ((x as f64 * sx) as u32).min(fw.saturating_sub(1));
+        let y0 = ((y as f64 * sy) as u32).min(fh.saturating_sub(1));
+        let w = ((w as f64 * sx).round() as u32).clamp(1, fw - x0);
+        let h = ((h as f64 * sy).round() as u32).clamp(1, fh - y0);
+        let bytes = image.as_bytes(0)?;
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for row in y0..y0 + h {
+            let at = ((row * fw + x0) * 4) as usize;
+            out.extend_from_slice(&bytes[at..at + (w * 4) as usize]);
+        }
+        let cut = Arc::new(RenderImage::new([image::Frame::new(
+            image::RgbaImage::from_raw(w, h, out)?,
+        )]));
+        let kept = RoundCut {
+            from: key,
+            crop,
+            image: cut.clone(),
+        };
+        if let Some(old) = self.round.replace(kept) {
+            cx.drop_image(old.image, Some(window));
+        }
+        Some(cut)
     }
 
     fn device_size(window: &Window, width: Pixels, height: Pixels) -> (u32, u32) {
@@ -719,11 +954,11 @@ impl Player {
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (width, height) = self.box_size(window);
-        let size = Self::device_size(window, width, height);
-        if self.open.as_ref().is_some_and(|o| o.size != size) {
-            self.reopen_at = Some(self.now());
-            self.open = None;
-        }
+        let size = match (&self.info, self.framed) {
+            (Some(info), true) => framed_size(info),
+            _ => Self::device_size(window, width, height),
+        };
+        self.follow_size(size, window, cx);
         if let Some(at) = self.reopen_at.take() {
             self.open_at(at, size);
         }
@@ -758,11 +993,20 @@ impl Render for Player {
             .bg(c(theme::PLAYER_BG))
             .border_1()
             .border_color(c(theme::LINE_INPUT))
-            .children(
+            .children(if self.framed {
+                self.draw_pieces(width, height, window, cx)
+            } else {
                 self.image
                     .clone()
-                    .map(|image| img(image).size_full().object_fit(ObjectFit::Fill)),
-            )
+                    .map(|image| {
+                        img(image)
+                            .size_full()
+                            .object_fit(ObjectFit::Fill)
+                            .into_any_element()
+                    })
+                    .into_iter()
+                    .collect()
+            })
             .children(paused.then(|| {
                 div()
                     .absolute()
@@ -832,5 +1076,40 @@ impl Render for Player {
             .child(picture)
             .child(self.controls(cx))
             .child(div().w_full().max_w(px(560.)).child(self.bar(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn looks_never_split_the_decoding() {
+        let mut player = Player::new(PathBuf::new(), PathBuf::new());
+        player.ranged = true;
+        player.looks = vec![(0.0, Vec::new()), (16.0, Vec::new()), (40.0, Vec::new())];
+        player.place(&[(100.0, 130.0), (200.0, 220.0)], 300.0);
+        let parts: Vec<(f64, f64, f64)> = player
+            .segments
+            .iter()
+            .map(|s| (s.offset, s.start, s.end))
+            .collect();
+        assert_eq!(parts, vec![(0.0, 100.0, 130.0), (30.0, 200.0, 220.0)]);
+        assert_eq!(player.total, 50.0);
+    }
+
+    #[test]
+    fn pieces_come_from_a_picture_no_bigger_than_the_source() {
+        let info = |width, height| VideoInfo {
+            width,
+            height,
+            fps: 60.0,
+            duration: 1.0,
+            has_audio: false,
+        };
+        assert_eq!(framed_size(&info(1920, 1080)), (1280, 720));
+        assert_eq!(framed_size(&info(2560, 1440)), (1280, 720));
+        assert_eq!(framed_size(&info(1280, 1024)), (900, 720));
+        assert_eq!(framed_size(&info(854, 480)), (854, 480));
     }
 }
