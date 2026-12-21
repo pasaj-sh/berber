@@ -29,6 +29,15 @@ winresource = "0.1.34"
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 
+# Without font-kit, GPUI draws no text at all on macOS.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+
+# Has its own `main`: macOS only creates a platform on the main thread.
+[[test]]
+name = "text"
+harness = false
+
 [package.metadata.bundle]
 name = "Berber"
 identifier = "sh.pasaj.berber"
