@@ -26,7 +26,7 @@ actions!(
     review,
     [
         Previous, Next, TogglePlay, Back, Forward, Approve, Reject, Confirm, Cancel, Reason1,
-        Reason2, Reason3, Reason4, Reason5, Reason6, ToggleMute,
+        Reason2, Reason3, Reason4, Reason5, Reason6, ToggleMute, Edit,
     ]
 );
 
@@ -51,6 +51,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("5", Reason5, context),
         KeyBinding::new("6", Reason6, context),
         KeyBinding::new("m", ToggleMute, context),
+        KeyBinding::new("e", Edit, context),
     ]);
 }
 
@@ -67,6 +68,10 @@ pub enum ReviewEvent {
     /// A short was approved, rejected or edited.
     Changed,
     OpenStreams,
+    OpenEditor {
+        stream_id: i64,
+        position: i64,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,6 +148,7 @@ impl ReviewScreen {
                     this.reset_fields(cx);
                     window.focus(&this.focus, cx);
                 }
+                TextFieldEvent::Focus | TextFieldEvent::Changed => {}
             }),
             cx.subscribe_in(
                 &description,
@@ -153,6 +159,7 @@ impl ReviewScreen {
                         this.save_fields(cx);
                         window.focus(&this.focus, cx);
                     }
+                    TextFieldEvent::Focus | TextFieldEvent::Changed => {}
                 },
             ),
             cx.subscribe_in(
@@ -161,7 +168,7 @@ impl ReviewScreen {
                 |this, _, event, window, cx| match event {
                     TextFieldEvent::Submit => this.confirm(&Confirm, window, cx),
                     TextFieldEvent::Cancel => this.cancel(&Cancel, window, cx),
-                    TextFieldEvent::Blur => {}
+                    TextFieldEvent::Blur | TextFieldEvent::Focus | TextFieldEvent::Changed => {}
                 },
             ),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -332,6 +339,13 @@ impl ReviewScreen {
         cx.notify();
     }
 
+    pub fn reload_short(&mut self, cx: &mut Context<Self>) {
+        self.reload(cx);
+        if let Some(id) = self.selected.take() {
+            self.select(id, cx);
+        }
+    }
+
     fn reset_fields(&mut self, cx: &mut Context<Self>) {
         let (title, description) = match self.current() {
             Some(short) => (
@@ -492,6 +506,20 @@ impl ReviewScreen {
             window.focus(&self.focus, cx);
             cx.notify();
         }
+    }
+
+    fn edit(&mut self, _: &Edit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.rejecting.is_some() {
+            return;
+        }
+        let Some(short) = self.current() else { return };
+        let (stream_id, position) = (short.stream_id, short.position);
+        self.save_fields(cx);
+        self.pause(cx);
+        cx.emit(ReviewEvent::OpenEditor {
+            stream_id,
+            position,
+        });
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
@@ -728,11 +756,19 @@ impl ReviewScreen {
                     .max_w(px(560.))
                     .mt(px(-8.))
                     .flex()
+                    .items_center()
                     .justify_between()
                     .text_size(px(12.))
                     .text_color(c(theme::MUTED))
                     .font_features(theme::tabular())
                     .child(i18n::start_at(start))
+                    .child(
+                        Button::new("edit-short", i18n::t(K::EditShort), Kind::Outline)
+                            .small()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.edit(&Edit, window, cx)),
+                            ),
+                    )
                     .child(i18n::end_at(end))
             }))
             .children(all_done.then(|| {
@@ -1138,6 +1174,7 @@ impl Render for ReviewScreen {
             .on_action(cx.listener(Self::reject))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::edit))
             .on_action(cx.listener(|this, _: &ToggleMute, _, cx| {
                 this.player.update(cx, |player, cx| player.toggle_mute(cx))
             }))

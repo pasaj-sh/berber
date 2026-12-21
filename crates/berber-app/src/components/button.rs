@@ -29,6 +29,8 @@ pub struct Button {
     text_size: Pixels,
     pad: Pixels,
     grow: bool,
+    square: bool,
+    disabled: bool,
     on_click: Option<Handler>,
 }
 
@@ -42,6 +44,8 @@ impl Button {
             text_size: px(14.),
             pad: px(22.),
             grow: false,
+            square: false,
+            disabled: false,
             on_click: None,
         }
     }
@@ -56,6 +60,16 @@ impl Button {
 
     pub fn height(mut self, height: Pixels) -> Self {
         self.height = height;
+        self
+    }
+
+    pub fn square(mut self) -> Self {
+        self.square = true;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 
@@ -90,9 +104,22 @@ impl RenderOnce for Button {
             .rounded(px(if self.height > px(40.) { 10. } else { 8. }))
             .text_size(self.text_size)
             .whitespace_nowrap()
-            .cursor_pointer()
             .child(self.label);
         let base = if self.grow { base.flex_1() } else { base };
+        let base = if self.square {
+            base.w(self.height).px_0()
+        } else {
+            base
+        };
+        if self.disabled {
+            let base = base.text_color(c(theme::DISABLED));
+            return match self.kind {
+                Kind::Link => base,
+                Kind::Primary | Kind::Approve => base.bg(c(theme::NAV_ACTIVE)),
+                _ => base.border_1().border_color(c(theme::LINE)),
+            };
+        }
+        let base = base.cursor_pointer();
         let styled = match self.kind {
             Kind::Primary => base
                 .bg(c(theme::PURPLE))

@@ -39,6 +39,7 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 enum Start {
     Streams,
     Review(i64),
+    Editor(i64, i64),
     /// The stream, and whether to hand it to the worker straight away.
     Processing(i64, bool),
     /// The setup step, counted from 1 as the walkthrough shows it.
@@ -46,21 +47,27 @@ enum Start {
 }
 
 impl Start {
-    /// `streams`, `review:3`, `processing:3`, `processing:3:start` or `setup:2`, as given in
-    /// `BERBER_START_SCREEN`.
+    /// `streams`, `review:3`, `editor:3:12`, `processing:3`, `processing:3:start` or
+    /// `setup:2`, as given in `BERBER_START_SCREEN`.
     fn parse(text: &str) -> Option<Self> {
         let mut parts = text.split(':');
         let screen = parts.next()?;
         let number = parts.next().map(|n| n.trim_start_matches('#'));
-        let start = match parts.next() {
-            None => false,
-            Some("start") => true,
-            Some(_) => return None,
-        };
+        let third = parts.next();
+        if parts.next().is_some() {
+            return None;
+        }
         let id = || number?.parse::<i64>().ok();
+        let start = match (screen, third) {
+            (_, None) => false,
+            ("processing", Some("start")) => true,
+            ("editor", Some(_)) => false,
+            _ => return None,
+        };
         Some(match screen {
             "streams" => Self::Streams,
             "review" => Self::Review(id()?),
+            "editor" => Self::Editor(id()?, third?.trim_start_matches('#').parse().ok()?),
             "processing" => Self::Processing(id()?, start),
             "setup" | "wizard" => Self::Setup(number.map_or(Some(1), |n| n.parse().ok())?),
             _ => return None,
@@ -83,8 +90,8 @@ fn main() -> Result<()> {
     let start = match std::env::var("BERBER_START_SCREEN") {
         Ok(text) => Start::parse(&text).ok_or_else(|| {
             anyhow::anyhow!(
-                "BERBER_START_SCREEN takes streams, review:<stream>, processing:<stream>[:start] \
-                 or setup:<step>, not {text:?}"
+                "BERBER_START_SCREEN takes streams, review:<stream>, editor:<stream>:<short>, \
+                 processing:<stream>[:start] or setup:<step>, not {text:?}"
             )
         })?,
         Err(_) => match review {
@@ -101,6 +108,7 @@ fn main() -> Result<()> {
         }
         components::text_field::bind_keys(cx);
         screens::review::bind_keys(cx);
+        screens::editor::bind_keys(cx);
         components::title_bar::bind_keys(cx);
         cx.bind_keys([KeyBinding::new(
             components::text_field::secondary!("q"),
@@ -133,6 +141,7 @@ fn main() -> Result<()> {
                     match start {
                         Start::Streams => {}
                         Start::Review(id) => berber.review(id, window, cx),
+                        Start::Editor(id, position) => berber.edit(id, position, window, cx),
                         Start::Processing(id, start) => {
                             berber.process(id, window, cx);
                             if start {
@@ -143,7 +152,7 @@ fn main() -> Result<()> {
                     }
                     berber
                 });
-                if !matches!(start, Start::Review(_)) {
+                if !matches!(start, Start::Review(_) | Start::Editor(..)) {
                     let focus = view.read(cx).focus_handle();
                     window.focus(&focus, cx);
                 }
@@ -174,6 +183,12 @@ mod tests {
         ));
         assert!(matches!(Start::parse("setup"), Some(Start::Setup(1))));
         assert!(matches!(Start::parse("wizard:4"), Some(Start::Setup(4))));
+        assert!(matches!(
+            Start::parse("editor:1:#12"),
+            Some(Start::Editor(1, 12))
+        ));
+        assert!(Start::parse("editor:1").is_none());
+        assert!(Start::parse("review:1:2").is_none());
         assert!(Start::parse("processing").is_none());
         assert!(Start::parse("processing:5:go").is_none());
         assert!(Start::parse("elsewhere").is_none());

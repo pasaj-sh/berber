@@ -79,6 +79,9 @@ pub enum TextFieldEvent {
     /// Escape.
     Cancel,
     Blur,
+    Focus,
+    /// The user typed, deleted or pasted.
+    Changed,
 }
 
 pub struct TextField {
@@ -96,6 +99,7 @@ pub struct TextField {
     bounds: Option<Bounds<Pixels>>,
     selecting: bool,
     _blur: Subscription,
+    _focus: Subscription,
 }
 
 /// The text as last laid out: each paragraph with where it starts in the content.
@@ -176,6 +180,7 @@ impl TextField {
     ) -> Self {
         let focus = cx.focus_handle();
         let blur = cx.on_blur(&focus, window, |_, _, cx| cx.emit(TextFieldEvent::Blur));
+        let focused = cx.on_focus(&focus, window, |_, _, cx| cx.emit(TextFieldEvent::Focus));
         Self {
             focus,
             content: String::new(),
@@ -191,6 +196,7 @@ impl TextField {
             bounds: None,
             selecting: false,
             _blur: blur,
+            _focus: focused,
         }
     }
 
@@ -582,6 +588,7 @@ impl EntityInputHandler for TextField {
         self.reversed = false;
         self.marked = None;
         window.notify_text_input_changed(&self.focus);
+        cx.emit(TextFieldEvent::Changed);
         cx.notify();
     }
 
@@ -607,6 +614,7 @@ impl EntityInputHandler for TextField {
             .unwrap_or_else(|| range.start + text.len()..range.start + text.len());
         self.reversed = false;
         window.notify_text_input_changed(&self.focus);
+        cx.emit(TextFieldEvent::Changed);
         cx.notify();
     }
 

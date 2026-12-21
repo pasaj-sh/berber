@@ -49,6 +49,9 @@ pub struct Edit {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Captions {
     pub position: Position,
+    /// Like a cue's own `y`, for every cue that has no place of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
     pub size: Size,
     pub highlight: Highlight,
     pub style: BrandKit,
@@ -90,6 +93,27 @@ text_enum! {
         Top => "top",
         Middle => "middle",
         Bottom => "bottom",
+    }
+}
+
+/// The highest and lowest a dragged cue's middle may go, as shares of the frame's height.
+pub const MIN_Y: f64 = 0.04;
+pub const MAX_Y: f64 = 0.96;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Place {
+    Preset(Position),
+    Free(f64),
+}
+
+impl Captions {
+    pub fn place_of(&self, cue: &Cue) -> Place {
+        match (cue.y, cue.position, self.y) {
+            (Some(y), _, _) => Place::Free(y),
+            (None, Some(position), _) => Place::Preset(position),
+            (None, None, Some(y)) => Place::Free(y),
+            (None, None, None) => Place::Preset(self.position),
+        }
     }
 }
 
@@ -290,6 +314,7 @@ pub fn generate(
         face: if layout == Layout::Screen { None } else { face },
         captions: Captions {
             position,
+            y: None,
             size: Size::Medium,
             highlight: Highlight::Color,
             style: BrandKit {

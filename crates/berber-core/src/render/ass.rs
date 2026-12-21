@@ -33,6 +33,10 @@ pub fn font_size(size: Size) -> u32 {
     }
 }
 
+pub fn outline(size: Size) -> f64 {
+    (f64::from(font_size(size)) / 10.5).round()
+}
+
 /// `#RRGGBB` as ASS writes colors: blue, green, red.
 pub fn color(hex: &str) -> Result<String> {
     let digits = hex.strip_prefix('#').unwrap_or(hex);
@@ -90,7 +94,7 @@ pub fn subtitles(edit: &Edit, composition: &Composition) -> Result<String> {
     let captions = &edit.captions;
     let family = family(captions.style.font);
     let size = font_size(captions.size);
-    let outline = (f64::from(size) / 10.5).round();
+    let edge = outline(captions.size);
     let accent = color(&captions.style.accent)?;
     let mut out = String::new();
     let _ = write!(
@@ -107,7 +111,7 @@ pub fn subtitles(edit: &Edit, composition: &Composition) -> Result<String> {
          Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, \
          Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, \
          Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-         Style: Cap,{family},{size},{WHITE},{WHITE},{BLACK},{BLACK},0,0,0,0,100,100,0,0,1,{outline},0,5,60,60,0,1\n\
+         Style: Cap,{family},{size},{WHITE},{WHITE},{BLACK},{BLACK},0,0,0,0,100,100,0,0,1,{edge},0,5,60,60,0,1\n\
          Style: Hook,{family},{HOOK_SIZE},{WHITE},{WHITE},{BLACK},&HB0000000,0,0,0,0,100,100,0,0,3,14,0,5,70,70,0,1\n\
          Style: End,{family},{END_SIZE},{WHITE},{WHITE},{BLACK},{BLACK},0,0,0,0,100,100,0,0,1,0,0,5,90,90,0,1\n\
          \n\
@@ -136,13 +140,19 @@ pub fn subtitles(edit: &Edit, composition: &Composition) -> Result<String> {
         );
     }
 
-    let y = composition.caption_y(captions.position);
-    let pos = format!("{{\\pos({},{y})}}", WIDTH / 2);
     for cue in &captions.cues {
         let words: Vec<String> = cue.words.iter().map(|w| shown(&w.text)).collect();
         if words.is_empty() {
             continue;
         }
+        let y = composition.cue_y(captions.place_of(cue));
+        let resize = match cue.size {
+            Some(own) if own != captions.size => {
+                format!("\\fs{}\\bord{}", font_size(own), outline(own))
+            }
+            _ => String::new(),
+        };
+        let pos = format!("{{\\pos({},{y}){resize}}}", WIDTH / 2);
         let mut line = |start: f64, end: f64, text: String| {
             let (start, end) = ((start - LEAD_S).max(0.0), (end - LEAD_S).max(0.0));
             if end - start >= 0.01 {
@@ -154,25 +164,32 @@ pub fn subtitles(edit: &Edit, composition: &Composition) -> Result<String> {
                 );
             }
         };
-        match captions.highlight {
-            Highlight::Off => line(cue.start, cue.end, words.join(" ")),
-            Highlight::Color => {
+        let lit = |i: usize| {
+            words
+                .iter()
+                .enumerate()
+                .map(|(j, text)| {
+                    if j == i {
+                        format!("{{\\c{accent}}}{text}{{\\c{WHITE_TEXT}}}")
+                    } else {
+                        text.clone()
+                    }
+                })
+                .collect::<Vec<String>>()
+                .join(" ")
+        };
+        match (
+            cue.emphasis.filter(|&i| i < words.len()),
+            captions.highlight,
+        ) {
+            (Some(i), _) => line(cue.start, cue.end, lit(i)),
+            (None, Highlight::Off) => line(cue.start, cue.end, words.join(" ")),
+            (None, Highlight::Color) => {
                 // The cue shows before its first word too, so the highlight never jumps ahead.
                 for (i, word) in cue.words.iter().enumerate() {
                     let start = if i == 0 { cue.start } else { word.start };
                     let end = cue.words.get(i + 1).map_or(cue.end, |next| next.start);
-                    let text: Vec<String> = words
-                        .iter()
-                        .enumerate()
-                        .map(|(j, text)| {
-                            if j == i {
-                                format!("{{\\c{accent}}}{text}{{\\c{WHITE_TEXT}}}")
-                            } else {
-                                text.clone()
-                            }
-                        })
-                        .collect();
-                    line(start, end, text.join(" "));
+                    line(start, end, lit(i));
                 }
             }
         }
@@ -232,6 +249,7 @@ mod tests {
                     text: "istiyorum".into(),
                 },
             ],
+            ..Cue::default()
         }];
         edit
     }
@@ -303,6 +321,62 @@ mod tests {
             subtitles(&edit, &composition),
             Err(Error::InvalidEdit(_))
         ));
+    }
+
+    #[test]
+    fn a_cue_keeps_its_own_place_size_and_word() {
+        let mut edit = edit();
+        edit.censor = false;
+        let cue = &mut edit.captions.cues[0];
+        cue.emphasis = Some(2);
+        cue.position = Some(Position::Top);
+        cue.size = Some(Size::Large);
+        let composition = compose(&edit, 1920, 1080);
+        assert_eq!(
+            dialogues(&subtitles(&edit, &composition).unwrap()),
+            [
+                "Dialogue: 0,0:00:00.10,0:00:01.40,Cap,,0,0,0,,{\\pos(540,74)\\fs90\\bord9}Siktir (bunu) {\\c&H00E5FF&}istiyorum{\\c&HFFFFFF&}"
+            ]
+        );
+
+        edit.captions.cues[0].size = Some(Size::Medium);
+        edit.captions.cues[0].emphasis = Some(7);
+        let ass = subtitles(&edit, &composition).unwrap();
+        assert_eq!(
+            dialogues(&ass).len(),
+            3,
+            "a word that is gone lights nothing up"
+        );
+        assert!(dialogues(&ass)[0].contains("{\\pos(540,74)}"), "{ass}");
+    }
+
+    #[test]
+    fn a_dragged_cue_goes_where_it_was_left() {
+        let mut edit = edit();
+        let composition = compose(&edit, 1920, 1080);
+        let at = |edit: &Edit| {
+            let ass = subtitles(edit, &composition).unwrap();
+            let line = dialogues(&ass)[0].to_string();
+            let from = line.find("\\pos(540,").unwrap() + 9;
+            let to = from + line[from..].find(')').unwrap();
+            line[from..to].parse::<u32>().unwrap()
+        };
+        let preset = at(&edit);
+        assert_eq!(preset, composition.caption_y(edit.captions.position));
+
+        edit.captions.cues[0].y = Some(0.25);
+        assert_eq!(at(&edit), 480);
+        edit.captions.cues[0].position = Some(Position::Bottom);
+        assert_eq!(at(&edit), 480, "a dragged place wins over a set one");
+        edit.captions.cues[0].y = Some(1.5);
+        assert_eq!(at(&edit), 1843, "kept inside the frame");
+
+        edit.captions.cues[0].y = None;
+        edit.captions.cues[0].position = None;
+        edit.captions.y = Some(0.5);
+        assert_eq!(at(&edit), 960);
+        edit.captions.cues[0].position = Some(Position::Top);
+        assert_eq!(at(&edit), composition.captions[0], "a cue's own place wins");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Where everything goes on the 1080x1920 frame, for each layout.
 
-use super::edit::{Edit, Position};
+use super::edit::{Edit, MAX_Y, MIN_Y, Place, Position};
 use crate::framing::{CropBox, Layout};
 
 pub const WIDTH: u32 = 1080;
@@ -71,6 +71,13 @@ impl Composition {
             Position::Top => self.captions[0],
             Position::Middle => self.captions[1],
             Position::Bottom => self.captions[2],
+        }
+    }
+
+    pub fn cue_y(&self, place: Place) -> u32 {
+        match place {
+            Place::Preset(position) => self.caption_y(position),
+            Place::Free(share) => (share.clamp(MIN_Y, MAX_Y) * f64::from(HEIGHT)).round() as u32,
         }
     }
 }

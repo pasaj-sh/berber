@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::edit::{Position, Size};
 use crate::transcript::Segment;
 
 /// A word's place on the short's clock, in seconds from its start.
@@ -14,11 +15,25 @@ pub struct CueWord {
 }
 
 /// What is on screen at once; each of its words is highlighted in turn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Cue {
     pub start: f64,
     pub end: f64,
     pub words: Vec<CueWord>,
+    /// The word kept in the accent color the whole time, instead of each word in turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emphasis: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<Position>,
+    /// Where the middle of the cue sits, as a share of the frame's height from the top; set
+    /// when it was dragged there, and then it wins over `position`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<Size>,
+    /// The user went over its words, so the ones Whisper was unsure of are taken as right.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked: bool,
 }
 
 /// Where the parts of the source a short is made of land on the short's clock.
@@ -191,13 +206,14 @@ pub fn cues(words: &[(CueWord, usize)]) -> Vec<Cue> {
                     text: w.text.clone(),
                 })
                 .collect(),
+            ..Cue::default()
         });
     }
     cues
 }
 
 /// Rounded to the millisecond, which keeps the edit file readable.
-fn millis(seconds: f64) -> f64 {
+pub(crate) fn millis(seconds: f64) -> f64 {
     (seconds * 1000.0).round() / 1000.0
 }
 

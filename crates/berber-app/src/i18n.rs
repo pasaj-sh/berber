@@ -128,8 +128,8 @@ keys! {
     PreviewSource => "Henüz render edilmedi: kaynak videodan önizleme",
         "Not rendered yet: previewing the source video";
     PlayerFailed => "Video açılamadı", "Could not open the video";
-    ShortcutHint => "J / K önceki · sonraki   ·   Space oynat   ·   M ses   ·   A onayla   ·   X reddet",
-        "J / K previous · next   ·   Space play   ·   M mute   ·   A approve   ·   X reject";
+    ShortcutHint => "J / K önceki · sonraki   ·   Space oynat   ·   M ses   ·   E düzenle   ·   A onayla   ·   X reddet",
+        "J / K previous · next   ·   Space play   ·   M mute   ·   E edit   ·   A approve   ·   X reject";
     RejectHint => "1–6 neden seç   ·   Enter reddet   ·   Esc vazgeç",
         "1–6 pick a reason   ·   Enter reject   ·   Esc cancel";
     ClaudeCode => "Claude Code", "Claude Code";
@@ -216,6 +216,57 @@ keys! {
     NoKeyYet => "anahtar yok", "no key yet";
     SubscriptionShort => "Claude aboneliği", "Claude subscription";
     NotFound => "bulunamadı", "not found";
+
+    NavEditor => "Düzenleyici", "Editor";
+    EditShort => "Altyazı ve kesimi düzenle", "Edit captions and cut";
+    BackToReview => "← İnceleme", "← Review";
+    TabCaptions => "Altyazı", "Captions";
+    TabFraming => "Kadraj", "Framing";
+    SaveAndRender => "Kaydet ve oluştur", "Save and render";
+    Captions => "Altyazılar", "Captions";
+    CaptionsHint => "Metne tıkla, düzelt. Değişiklik videoya hemen yansır.",
+        "Click the text to fix it. Changes show in the video right away.";
+    CheckIt => "Kontrol et", "Check";
+    CueStart => "Başlangıç", "Start";
+    CueEnd => "Bitiş", "End";
+    HighlightWord => "Vurgulu kelime", "Highlighted word";
+    InTurn => "Sırayla", "In turn";
+    AccentForAll => "Vurgu rengi · tüm altyazılar", "Highlight color · all captions";
+    PositionForAll => "Konum · tüm altyazılar", "Position · all captions";
+    PositionForThis => "Konum · sadece bu altyazı", "Position · this caption only";
+    DragHint => "Önizlemedeki altyazıyı sürükleyerek de taşıyabilirsin.",
+        "You can also drag the caption in the preview.";
+    OnlyThis => "Sadece bu altyazı", "Only this caption";
+    OnlyThisHint => "Konum ve boyut yalnızca bunu değiştirir. Kısayol: önizlemede Alt ile sürükle.",
+        "Position and size change only this one. Shortcut: Alt-drag in the preview.";
+    BackToShared => "Ortak ayara dön", "Back to the shared look";
+    OwnTag => "Özel", "Own";
+    PositionTop => "Üst", "Top";
+    PositionMiddle => "Orta", "Middle";
+    PositionBottom => "Alt", "Bottom";
+    SizeForAll => "Boyut · tüm altyazılar", "Size · all captions";
+    SizeForThis => "Boyut · sadece bu altyazı", "Size · this caption only";
+    SizeSmall => "Küçük", "Small";
+    SizeMedium => "Orta", "Medium";
+    SizeLarge => "Büyük", "Large";
+    Split => "Böl", "Split";
+    DeleteCue => "Sil", "Delete";
+    CutSilences => "Sessizlikleri kes", "Cut silences";
+    TrackVideo => "Video", "Video";
+    TrackCaptions => "Altyazı", "Captions";
+    TrackChat => "Chat", "Chat";
+    TrackAudio => "Ses", "Audio";
+    Saved => "Kaydedildi", "Saved";
+    Saving => "Kaydedilecek…", "Saving…";
+    SaveFailed => "Kaydedilemedi:", "Could not save:";
+    RenderDone => "Video yeniden oluşturuldu.", "The video is made again.";
+    RenderFailed => "Oluşturulamadı:", "Could not render:";
+    NoEditFile => "Bu shortun düzenleme dosyası henüz yok. Short render edildikten sonra düzenleyebilirsin.",
+        "This short has no edit file yet. You can edit it once it is rendered.";
+    NoCaptions => "Bu shortta altyazı yok.", "This short has no captions.";
+    PickCaption => "Düzenlemek için bir altyazı seç.", "Pick a caption to edit it.";
+    EditorHint => "Space oynat   ·   S böl   ·   Del sil   ·   Ctrl+Z geri al   ·   Ctrl+Shift+Z yinele",
+        "Space play   ·   S split   ·   Del delete   ·   Ctrl+Z undo   ·   Ctrl+Shift+Z redo";
 }
 
 pub fn t(key: K) -> &'static str {
@@ -562,6 +613,52 @@ pub fn start_at(at: f64) -> String {
 
 pub fn end_at(at: f64) -> String {
     pick(format!("Bitiş {}", clock(at)), format!("End {}", clock(at)))
+}
+
+pub fn clip(number: usize, at: f64) -> String {
+    pick(
+        format!("Klip {number} · {}", clock(at)),
+        format!("Clip {number} · {}", clock(at)),
+    )
+}
+
+pub fn reset_owns(count: usize) -> String {
+    pick(
+        format!("Tüm istisnaları sıfırla ({count})"),
+        format!("Reset all exceptions ({count})"),
+    )
+}
+
+pub fn caption_number(number: usize) -> String {
+    pick(format!("Altyazı {number}"), format!("Caption {number}"))
+}
+
+pub fn editor_meta(position: i64, duration: f64, cues: usize, unsure: usize) -> String {
+    let length = crate::format::tenths(duration);
+    let check = match (unsure, lang()) {
+        (0, Lang::Tr) => "hepsi kontrol edildi".to_string(),
+        (0, Lang::En) => "all checked".to_string(),
+        (n, Lang::Tr) => format!("{n} kontrol bekliyor"),
+        (n, Lang::En) => format!("{n} to check"),
+    };
+    pick(
+        format!("Short {position:02} · {length} · {cues} altyazı · {check}"),
+        format!("Short {position:02} · {length} · {cues} captions · {check}"),
+    )
+}
+
+pub fn showing(from: f64, to: f64) -> String {
+    pick(
+        format!("{} – {} gösteriliyor", seconds(from), seconds(to)),
+        format!("showing {} – {}", seconds(from), seconds(to)),
+    )
+}
+
+pub fn rendering(fraction: f64) -> String {
+    pick(
+        format!("Oluşturuluyor %{:.0}", fraction * 100.0),
+        format!("Rendering {:.0}%", fraction * 100.0),
+    )
 }
 
 pub fn in_stream(from: f64, to: f64) -> String {

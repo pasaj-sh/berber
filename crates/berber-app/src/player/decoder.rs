@@ -137,6 +137,76 @@ pub struct Counters {
     pub audio_underruns: AtomicU64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Piece {
+    /// `(x, y, w, h)` in pixels of the source.
+    pub crop: (u32, u32, u32, u32),
+    /// `(x, y, w, h)` as shares of the frame's width and height.
+    pub at: (f64, f64, f64, f64),
+    pub blur: bool,
+    pub round: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Picture {
+    Fill,
+    Letterbox,
+    Composed(Vec<Piece>),
+}
+
+impl Picture {
+    fn filter(&self, (w, h): (u32, u32)) -> String {
+        match self {
+            Self::Fill => format!("scale={w}:{h}:flags=bilinear"),
+            Self::Letterbox => format!(
+                "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,\
+                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x111114"
+            ),
+            Self::Composed(pieces) if pieces.is_empty() => Self::Letterbox.filter((w, h)),
+            Self::Composed(pieces) => {
+                let n = pieces.len();
+                let mut graph = format!("split={}[base]", n + 1);
+                for i in 0..n {
+                    graph.push_str(&format!("[s{i}]"));
+                }
+                graph.push_str(&format!(
+                    ";[base]scale={w}:{h},drawbox=x=0:y=0:w={w}:h={h}:color=0x111114:t=fill[c0]"
+                ));
+                let px = |share: f64, of: u32| (share * f64::from(of)).round() as i64;
+                for (i, piece) in pieces.iter().enumerate() {
+                    let (cx, cy, cw, ch) = piece.crop;
+                    let (x, y, pw, ph) = piece.at;
+                    let pw = px(pw, w).max(2);
+                    let ph = px(ph, h).max(2);
+                    let blur = if piece.blur {
+                        ",boxblur=10:1,eq=brightness=-0.15"
+                    } else {
+                        ""
+                    };
+                    let round = if piece.round {
+                        ",format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':\
+                         a='255*lte(hypot(X-W/2,Y-H/2),W/2)'"
+                    } else {
+                        ""
+                    };
+                    let out = if i + 1 == n {
+                        String::new()
+                    } else {
+                        format!("[c{}]", i + 1)
+                    };
+                    graph.push_str(&format!(
+                        ";[s{i}]crop={cw}:{ch}:{cx}:{cy},scale={pw}:{ph}:flags=bilinear{blur}{round}[p{i}];\
+                         [c{i}][p{i}]overlay={}:{}{out}",
+                        px(x, w),
+                        px(y, h)
+                    ));
+                }
+                graph
+            }
+        }
+    }
+}
+
 /// What to decode and how to show it.
 pub struct Request<'a> {
     pub path: &'a Path,
@@ -145,8 +215,7 @@ pub struct Request<'a> {
     pub end: f64,
     /// The picture's size on screen, in device pixels.
     pub size: (u32, u32),
-    /// Fit the whole picture with bars around it, instead of filling the size.
-    pub letterbox: bool,
+    pub picture: &'a Picture,
     pub paused: bool,
     /// The gain, as `f32` bits, read on every sound callback so it can change while playing.
     pub volume: Arc<AtomicU32>,
@@ -308,14 +377,7 @@ fn spawn_video(
     let (w, h) = request.size;
     let fps = request.info.fps;
     let start = request.start;
-    let filter = if request.letterbox {
-        format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bilinear,\
-             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x111114"
-        )
-    } else {
-        format!("scale={w}:{h}:flags=bilinear")
-    };
+    let filter = request.picture.filter((w, h));
     let mut child = Command::new(ffmpeg)
         .args(["-nostdin", "-loglevel", "error"])
         .args(["-ss", &format!("{start:.3}")])
@@ -504,4 +566,42 @@ pub fn locate(paths: &berber_core::Paths) -> (PathBuf, PathBuf) {
             .unwrap_or_else(|| PathBuf::from(tool.as_str()))
     };
     (find(Tool::Ffmpeg), find(Tool::Ffprobe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composed_pictures_are_one_filter_graph() {
+        let picture = Picture::Composed(vec![
+            Piece {
+                crop: (0, 0, 1920, 1080),
+                at: (0.0, 0.0, 1.0, 1.0),
+                blur: true,
+                round: false,
+            },
+            Piece {
+                crop: (1500, 40, 390, 220),
+                at: (0.0, 0.25, 1.0, 0.25),
+                blur: false,
+                round: true,
+            },
+        ]);
+        assert_eq!(
+            picture.filter((216, 384)),
+            "split=3[base][s0][s1];\
+             [base]scale=216:384,drawbox=x=0:y=0:w=216:h=384:color=0x111114:t=fill[c0];\
+             [s0]crop=1920:1080:0:0,scale=216:384:flags=bilinear,boxblur=10:1,eq=brightness=-0.15[p0];\
+             [c0][p0]overlay=0:0[c1];\
+             [s1]crop=390:220:1500:40,scale=216:96:flags=bilinear,format=yuva420p,\
+             geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='255*lte(hypot(X-W/2,Y-H/2),W/2)'[p1];\
+             [c1][p1]overlay=0:96"
+        );
+        assert!(
+            Picture::Composed(Vec::new())
+                .filter((2, 2))
+                .starts_with("scale=2:2:force")
+        );
+    }
 }

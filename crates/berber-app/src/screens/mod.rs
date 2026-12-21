@@ -1,3 +1,4 @@
+pub mod editor;
 pub mod processing;
 pub mod review;
 pub mod setup;
@@ -13,6 +14,7 @@ pub enum Screen {
     Streams,
     Processing,
     Review,
+    Editor,
     Approved,
     Brand,
     Settings,
@@ -25,6 +27,7 @@ impl Screen {
             Self::Streams => K::NavStreams,
             Self::Processing => K::NavProcessing,
             Self::Review => K::NavReview,
+            Self::Editor => K::NavEditor,
             Self::Approved => K::NavApproved,
             Self::Brand => K::NavBrand,
             Self::Settings => K::NavSettings,
@@ -37,6 +40,7 @@ impl Screen {
             Self::Streams => "nav-streams",
             Self::Processing => "nav-processing",
             Self::Review => "nav-review",
+            Self::Editor => "nav-editor",
             Self::Approved => "nav-approved",
             Self::Brand => "nav-brand",
             Self::Settings => "nav-settings",
@@ -48,6 +52,7 @@ impl Screen {
     pub fn in_sidebar(self) -> Self {
         match self {
             Self::Processing => Self::Streams,
+            Self::Editor => Self::Review,
             other => other,
         }
     }

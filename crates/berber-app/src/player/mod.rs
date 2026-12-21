@@ -11,12 +11,12 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, Image, ImageFormat, MouseButton, MouseDownEvent, ObjectFit, Pixels,
-    RenderImage, Task, Window, canvas, div, img, prelude::*, px, relative,
+    AnyElement, App, Bounds, Context, Image, ImageFormat, MouseButton, MouseDownEvent, ObjectFit,
+    Pixels, RenderImage, Task, Window, canvas, div, img, prelude::*, px, relative,
 };
 
-pub use decoder::locate;
-use decoder::{Decoder, Request, VideoInfo};
+use decoder::{Decoder, Picture, Request, VideoInfo};
+pub use decoder::{Piece, locate};
 
 use crate::components::button::{Button, Kind};
 use crate::format::seconds;
@@ -63,7 +63,12 @@ pub enum Media {
     Rendered(PathBuf),
     /// The stream's video, played across the short's ranges.
     Source(PathBuf),
+    Framed(PathBuf, Vec<Piece>),
 }
+
+/// Drawn over the picture: given where the timeline is, whether it is playing and how wide the
+/// picture is.
+pub type Overlay = Rc<dyn Fn(f64, bool, Pixels, &mut Window, &mut App) -> AnyElement>;
 
 struct Segment {
     /// Where the segment starts on the player's timeline.
@@ -84,7 +89,13 @@ pub struct Player {
     ffprobe: PathBuf,
     path: Option<PathBuf>,
     info: Option<VideoInfo>,
-    letterbox: bool,
+    picture: Picture,
+    /// Plays parts of a longer video rather than a whole one.
+    ranged: bool,
+    /// Says the source is shown because there is no render yet.
+    source_note: bool,
+    compact: Option<(Pixels, Pixels)>,
+    overlay: Option<Overlay>,
     segments: Vec<Segment>,
     /// Where the short's parts meet, as shares of the timeline.
     cuts: Vec<f64>,
@@ -130,7 +141,11 @@ impl Player {
             ffprobe,
             path: None,
             info: None,
-            letterbox: false,
+            picture: Picture::Fill,
+            ranged: false,
+            source_note: false,
+            compact: None,
+            overlay: None,
             segments: Vec::new(),
             cuts: Vec::new(),
             total: 0.0,
@@ -159,10 +174,12 @@ impl Player {
     /// short is made of.
     pub fn load(&mut self, media: Media, ranges: &[(f64, f64)], cx: &mut Context<Self>) {
         self.unload(cx);
-        let (path, letterbox) = match media {
-            Media::Rendered(path) => (path, false),
-            Media::Source(path) => (path, true),
+        let (path, picture, source_note) = match media {
+            Media::Rendered(path) => (path, Picture::Fill, false),
+            Media::Source(path) => (path, Picture::Letterbox, true),
+            Media::Framed(path, pieces) => (path, Picture::Composed(pieces), false),
         };
+        let letterbox = picture != Picture::Fill;
         let info = match decoder::probe(&self.ffprobe, &path) {
             Ok(info) => info,
             Err(e) => {
@@ -172,41 +189,8 @@ impl Player {
                 return;
             }
         };
-        let lengths: Vec<f64> = ranges.iter().map(|(a, b)| (b - a).max(0.0)).collect();
-        let parts: f64 = lengths.iter().sum();
-        self.segments = if letterbox {
-            let mut offset = 0.0;
-            ranges
-                .iter()
-                .map(|&(start, end)| {
-                    let segment = Segment { offset, start, end };
-                    offset += end - start;
-                    segment
-                })
-                .collect()
-        } else {
-            vec![Segment {
-                offset: 0.0,
-                start: 0.0,
-                end: info.duration,
-            }]
-        };
-        self.total = self
-            .segments
-            .last()
-            .map_or(0.0, |s| s.offset + s.end - s.start);
-        self.cuts = if parts > 0.0 {
-            lengths
-                .iter()
-                .scan(0.0, |at, len| {
-                    *at += len;
-                    Some(*at / parts)
-                })
-                .take(lengths.len().saturating_sub(1))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        self.ranged = letterbox;
+        self.place(ranges, info.duration);
         if self.stats.is_some() {
             eprintln!(
                 "playing {} ({}x{} @ {:.2} fps, {:.1} s, sound: {}, {})",
@@ -225,10 +209,91 @@ impl Player {
         }
         self.path = Some(path);
         self.info = Some(info);
-        self.letterbox = letterbox;
+        self.picture = picture;
+        self.source_note = source_note;
         self.playing = false;
         self.reopen_at = Some(0.0);
         cx.notify();
+    }
+
+    fn place(&mut self, ranges: &[(f64, f64)], duration: f64) {
+        let lengths: Vec<f64> = ranges.iter().map(|(a, b)| (b - a).max(0.0)).collect();
+        let parts: f64 = lengths.iter().sum();
+        self.segments = if self.ranged {
+            let mut offset = 0.0;
+            ranges
+                .iter()
+                .map(|&(start, end)| {
+                    let segment = Segment { offset, start, end };
+                    offset += end - start;
+                    segment
+                })
+                .collect()
+        } else {
+            vec![Segment {
+                offset: 0.0,
+                start: 0.0,
+                end: duration,
+            }]
+        };
+        self.total = self
+            .segments
+            .last()
+            .map_or(0.0, |s| s.offset + s.end - s.start);
+        self.cuts = if parts > 0.0 {
+            lengths
+                .iter()
+                .scan(0.0, |at, len| {
+                    *at += len;
+                    Some(*at / parts)
+                })
+                .take(lengths.len().saturating_sub(1))
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// Plays other parts of the same video, from `at` on the new timeline.
+    pub fn set_ranges(&mut self, ranges: &[(f64, f64)], at: f64, cx: &mut Context<Self>) {
+        let Some(info) = &self.info else { return };
+        if !self.ranged {
+            return;
+        }
+        let duration = info.duration;
+        self.place(ranges, duration);
+        self.open = None;
+        self.position = at.clamp(0.0, (self.total - 0.1).max(0.0));
+        self.reopen_at = Some(self.position);
+        cx.notify();
+    }
+
+    /// `reserve` shorter than the window and at most `width` wide, with only a play button and
+    /// the time under it.
+    pub fn compact(&mut self, reserve: Pixels, width: Pixels) {
+        self.compact = Some((reserve, width));
+    }
+
+    pub fn set_pieces(&mut self, pieces: Vec<Piece>, cx: &mut Context<Self>) {
+        if !matches!(self.picture, Picture::Composed(_)) {
+            return;
+        }
+        self.picture = Picture::Composed(pieces);
+        if self.path.is_some() {
+            let at = self.now();
+            self.open = None;
+            self.position = at;
+            self.reopen_at = Some(at);
+        }
+        cx.notify();
+    }
+
+    pub fn set_overlay(&mut self, overlay: Option<Overlay>) {
+        self.overlay = overlay;
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing
     }
 
     pub fn unload(&mut self, cx: &mut Context<Self>) {
@@ -302,7 +367,7 @@ impl Player {
         cx.notify();
     }
 
-    fn now(&self) -> f64 {
+    pub fn now(&self) -> f64 {
         match &self.open {
             Some(open) if !open.first_frame => {
                 let segment = &self.segments[open.segment];
@@ -333,7 +398,7 @@ impl Player {
             start,
             end: segment.end,
             size,
-            letterbox: self.letterbox,
+            picture: &self.picture,
             paused: !self.playing,
             volume: self.volume.clone(),
         };
@@ -435,8 +500,13 @@ impl Player {
     }
 
     /// The picture's box for a window this big: as tall as fits, 9:16.
-    fn box_size(window: &Window) -> (Pixels, Pixels) {
-        let height = (window.viewport_size().height - px(320.)).clamp(px(320.), px(960.));
+    fn box_size(&self, window: &Window) -> (Pixels, Pixels) {
+        let height = match self.compact {
+            Some((reserve, width)) => (window.viewport_size().height - reserve)
+                .clamp(px(240.), px(960.))
+                .min(width * 16. / 9.),
+            None => (window.viewport_size().height - px(320.)).clamp(px(320.), px(960.)),
+        };
         let height = height.round();
         ((height * 9. / 16.).round(), height)
     }
@@ -499,6 +569,45 @@ impl Player {
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| this.seek_by(5.0, cx))),
             )
+    }
+
+    fn small_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon = if self.playing {
+            PAUSE.clone()
+        } else {
+            PLAY.clone()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .id("play")
+                    .size(px(40.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(c(theme::PURPLE))
+                    .hover(|s| s.bg(c(0xA066FF)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(img(icon).size(px(14.)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
+            )
+            .child(
+                div()
+                    .font_features(theme::tabular())
+                    .text_color(c(theme::TEXT_DIM))
+                    .text_size(px(13.))
+                    .child(format!(
+                        "{} / {}",
+                        crate::format::tenths(self.now()),
+                        crate::format::tenths(self.total)
+                    )),
+            )
+            .child(self.volume_control(cx))
     }
 
     fn volume_control(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -609,7 +718,7 @@ impl Player {
 
 impl Render for Player {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (width, height) = Self::box_size(window);
+        let (width, height) = self.box_size(window);
         let size = Self::device_size(window, width, height);
         if self.open.as_ref().is_some_and(|o| o.size != size) {
             self.reopen_at = Some(self.now());
@@ -672,7 +781,14 @@ impl Render for Player {
                             .child(img(PLAY.clone()).size(px(26.))),
                     )
             }))
-            .children(self.letterbox.then(|| {
+            .children(self.overlay.clone().map(|overlay| {
+                let now = self.now();
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(overlay(now, self.playing, width, window, cx))
+            }))
+            .children(self.source_note.then(|| {
                 div()
                     .absolute()
                     .bottom(px(10.))
@@ -698,6 +814,15 @@ impl Render for Player {
                     .child(error)
             }));
 
+        if self.compact.is_some() {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.))
+                .child(picture)
+                .child(self.small_controls(cx));
+        }
         div()
             .w_full()
             .flex()

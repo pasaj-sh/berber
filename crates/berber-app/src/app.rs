@@ -8,6 +8,7 @@ use crate::components::sidebar::Sidebar;
 use crate::components::title_bar::{self, TitleBar};
 use crate::data::{Data, Hub};
 use crate::i18n::{self, K};
+use crate::screens::editor::{EditorEvent, EditorScreen};
 use crate::screens::processing::{ProcessingEvent, ProcessingScreen};
 use crate::screens::review::{ReviewEvent, ReviewScreen};
 use crate::screens::setup::{SetupEvent, SetupScreen};
@@ -22,6 +23,7 @@ pub struct Berber {
     streams: Entity<StreamsScreen>,
     processing: Entity<ProcessingScreen>,
     review: Entity<ReviewScreen>,
+    editor: Entity<EditorScreen>,
     setup: Entity<SetupScreen>,
     title_bar: Entity<TitleBar>,
     pending: usize,
@@ -47,6 +49,7 @@ impl Berber {
         let processing = cx.new(|cx| ProcessingScreen::new(data.clone(), hub.clone(), cx));
         let review = cx.new(|cx| ReviewScreen::new(data.clone(), hub.clone(), window, cx));
         let setup = cx.new(|cx| SetupScreen::new(data.clone(), hub.clone(), window, cx));
+        let editor = cx.new(|cx| EditorScreen::new(data.clone(), cx));
         let subscriptions = vec![
             cx.subscribe_in(&streams, window, |this, _, event, window, cx| match event {
                 StreamsEvent::OpenReview(id) => this.review(*id, window, cx),
@@ -89,6 +92,17 @@ impl Berber {
                     this.streams.update(cx, |streams, cx| streams.reload(cx));
                 }
                 ReviewEvent::OpenStreams => this.navigate(Screen::Streams, window, cx),
+                ReviewEvent::OpenEditor {
+                    stream_id,
+                    position,
+                } => this.edit(*stream_id, *position, window, cx),
+            }),
+            cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
+                EditorEvent::Back => {
+                    this.review.update(cx, |review, cx| review.reload_short(cx));
+                    this.navigate(Screen::Review, window, cx);
+                }
+                EditorEvent::Changed => this.review.update(cx, |review, cx| review.reload(cx)),
             }),
         ];
         let mut berber = Self {
@@ -97,6 +111,7 @@ impl Berber {
             streams,
             processing,
             review,
+            editor,
             setup,
             title_bar: cx.new(|cx| TitleBar::new(Screen::Streams, cx)),
             pending: 0,
@@ -116,6 +131,23 @@ impl Berber {
         self.review
             .update(cx, |review, cx| review.open(Some(id), cx));
         self.navigate(Screen::Review, window, cx);
+    }
+
+    pub fn edit(
+        &mut self,
+        stream_id: i64,
+        position: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.review.read(cx).stream_id() != Some(stream_id) {
+            self.review
+                .update(cx, |review, cx| review.open(Some(stream_id), cx));
+        }
+        self.editor.update(cx, |editor, cx| {
+            editor.open(stream_id, position, window, cx)
+        });
+        self.navigate(Screen::Editor, window, cx);
     }
 
     pub fn process(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
@@ -167,6 +199,9 @@ impl Berber {
         if self.screen == Screen::Review && screen != Screen::Review {
             self.review.update(cx, |review, cx| review.pause(cx));
         }
+        if self.screen == Screen::Editor && screen != Screen::Editor {
+            self.editor.update(cx, |editor, cx| editor.leave(cx));
+        }
         if self.screen == Screen::Processing && screen != Screen::Processing {
             self.processing
                 .update(cx, |processing, _| processing.leave());
@@ -185,6 +220,10 @@ impl Berber {
                 window.focus(&focus, cx);
             }
             Screen::Streams => self.streams.update(cx, |streams, cx| streams.reload(cx)),
+            Screen::Editor => {
+                let focus = self.editor.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
             _ => window.focus(&self.focus, cx),
         }
         cx.notify();
@@ -235,6 +274,7 @@ impl Render for Berber {
             Screen::Streams => self.streams.clone().into_any_element(),
             Screen::Processing => self.processing.clone().into_any_element(),
             Screen::Review => self.review.clone().into_any_element(),
+            Screen::Editor => self.editor.clone().into_any_element(),
             Screen::Settings => screens::coming_soon(Screen::Settings)
                 .child(
                     div().child(

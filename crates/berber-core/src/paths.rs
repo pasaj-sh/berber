@@ -24,6 +24,7 @@ const SHORTS_DIR: &str = "shorts";
 const EDIT_FILE: &str = "edit.json";
 const SHORT_VIDEO_FILE: &str = "short.mp4";
 const RENDERED_FILE: &str = "rendered.json";
+const LEVELS_FILE: &str = "levels.json";
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -169,6 +170,10 @@ impl Paths {
     /// What the last render of a short was made from, so an unchanged short is not rendered again.
     pub fn rendered_path(&self, stream_id: i64, position: i64) -> PathBuf {
         self.short_dir(stream_id, position).join(RENDERED_FILE)
+    }
+
+    pub fn levels_path(&self, stream_id: i64, position: i64) -> PathBuf {
+        self.short_dir(stream_id, position).join(LEVELS_FILE)
     }
 
     pub fn fonts_dir(&self) -> Result<PathBuf> {

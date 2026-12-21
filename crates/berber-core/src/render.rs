@@ -9,6 +9,8 @@ pub mod export;
 pub mod fonts;
 pub mod graph;
 pub mod images;
+pub mod levels;
+pub mod session;
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -46,7 +48,7 @@ impl Rendered {
     }
 }
 
-fn stamp(path: &Path) -> String {
+pub(crate) fn stamp(path: &Path) -> String {
     match fs::metadata(path) {
         Ok(meta) => {
             let modified = meta
