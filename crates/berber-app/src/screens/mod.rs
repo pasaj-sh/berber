@@ -3,6 +3,7 @@ pub mod brand;
 pub mod editor;
 pub mod processing;
 pub mod review;
+pub mod settings;
 pub mod setup;
 pub mod streams;
 

@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use berber_core::framing::Layout;
 use berber_core::learn::Lesson;
-use berber_core::settings::{Language, Llm, LlmModel, Profile, WhisperModel};
+use berber_core::settings::{
+    Group, Key, Kind, Language, Llm, LlmEffort, LlmModel, Profile, WhisperModel,
+};
 use berber_core::store::{RejectReason, ShortStatus};
 use berber_core::{ErrorKind, Message};
 
@@ -297,6 +299,7 @@ keys! {
         "Space play   ·   S split   ·   Del delete   ·   Ctrl+Z undo   ·   Ctrl+Shift+Z redo";
 
     ChangeFolder => "Klasörü değiştir", "Change folder";
+    Change => "Değiştir", "Change";
     FolderPickerFailed => "Klasör seçme penceresi açılamadı", "Could not open the folder picker";
     OpenFolder => "Klasörü aç", "Open folder";
     ChooseFolderPrompt => "Shortların çıkarılacağı klasörü seç", "Choose where shorts are exported";
@@ -374,6 +377,28 @@ keys! {
     BrandUndo => "Geri al", "Undo";
     BrandUndone => "Geri alındı; short'lar eski hâline döndü.",
         "Undone; the shorts are back as they were.";
+
+    SettingsIntro => "Her değişiklik hemen kaydedilir ve sıradaki yayından itibaren geçerli olur.",
+        "Every change is saved right away and applies from the next stream on.";
+    SettingOn => "Açık", "On";
+    SettingOff => "Kapalı", "Off";
+    UseDefault => "Varsayılana dön", "Use the default";
+    Download => "İndir", "Download";
+    LookAgain => "Tekrar bak", "Look again";
+    KeySaveAndTest => "Kaydet ve dene", "Save and test";
+    KeyRemove => "Anahtarı kaldır", "Remove the key";
+    KeyRemoved => "Anahtar parola kasasından kaldırıldı.", "The key was removed from the keychain.";
+    KeyNotRemoved => "Anahtar kaldırılamadı:", "The key was not removed:";
+    KeyNewPlaceholder => "Yeni anahtar: sk-ant-…", "New key: sk-ant-…";
+    VocabularyPlaceholder => "Kelime ekle ve Enter'a bas; virgülle birden fazla",
+        "Add a word and press Enter; several with commas";
+    VocabularyEmpty => "Henüz kelime yok.", "No words yet.";
+    RemoveWord => "Kaldır", "Remove";
+    SettingsBrandBody => "Bu ayarlar canlı önizlemeyle Marka kiti ekranında:",
+        "These live on the Brand kit screen, with a live preview:";
+    OpenBrand => "Marka kitini aç", "Open the brand kit";
+    SettingsSetupBody => "Dil, kanal tipi, model ve yapay zekâ adımlarını baştan geç.",
+        "Walk through language, channel type, model and AI again.";
 }
 
 pub fn t(key: K) -> &'static str {
@@ -395,6 +420,186 @@ pub fn llm(llm: Llm) -> &'static str {
         Llm::ClaudeCode => t(K::ClaudeCode),
         Llm::ApiKey => t(K::ApiKey),
     }
+}
+
+pub fn group(group: Group) -> &'static str {
+    match group {
+        Group::General => pick("Genel", "General"),
+        Group::Speech => t(K::StepSpeech),
+        Group::Claude => t(K::StepAi),
+        Group::Shorts => t(K::Shorts),
+        Group::BrandKit => t(K::NavBrand),
+    }
+}
+
+pub fn setting(key: Key) -> (&'static str, &'static str) {
+    match key {
+        Key::Language => pick(
+            ("Dil", "Arayüzün ve yazılan başlıkların dili."),
+            (
+                "Language",
+                "The language of the app and of the titles it writes.",
+            ),
+        ),
+        Key::Profile => pick(
+            ("Kanal tipi", "Berber iyi anı buna göre arar."),
+            (
+                "Channel type",
+                "Decides what Berber counts as a good moment.",
+            ),
+        ),
+        Key::WhisperModel => pick(
+            (
+                "Model",
+                "Daha hızlı ya da daha doğru. Bir kez indirilir, sonra internetsiz çalışır.",
+            ),
+            (
+                "Model",
+                "Faster or more accurate. Downloads once, then works offline.",
+            ),
+        ),
+        Key::Llm => pick(
+            ("Bağlantı", "Berber'in Claude'a nasıl ulaşacağı."),
+            ("Connection", "How Berber reaches Claude."),
+        ),
+        Key::LlmModel => pick(
+            ("Model", "Shortları kesen ve başlıklarını yazan model."),
+            (
+                "Model",
+                "The model that cuts shorts and writes their titles.",
+            ),
+        ),
+        Key::LlmFindModel => pick(
+            (
+                "Tarama modeli",
+                "Bütün yayını okuyup anları arayan, daha ucuz model.",
+            ),
+            (
+                "Scanning model",
+                "The cheaper model that reads the whole stream for moments.",
+            ),
+        ),
+        Key::LlmEffort => pick(
+            (
+                "Düşünme seviyesi",
+                "Claude'un ne kadar düşüneceği; Otomatik'te her adım kendisi seçer.",
+            ),
+            (
+                "Effort",
+                "How hard Claude thinks; with Auto each step chooses.",
+            ),
+        ),
+        Key::MinScore => pick(
+            (
+                "En düşük puan",
+                "Bir shortun tutulması için 10 üzerinden alması gereken puan. Boş bırakırsan kanal tipininki geçerli.",
+            ),
+            (
+                "Minimum score",
+                "The score out of 10 a short needs to be kept. Leave it empty to use the channel type's.",
+            ),
+        ),
+        Key::Censor => pick(
+            (
+                "Küfürleri gizle",
+                "Başlık, açıklama, chat mesajı ve altyazılarda.",
+            ),
+            (
+                "Mask swear words",
+                "In titles, descriptions, chat messages and captions.",
+            ),
+        ),
+        Key::Vocabulary => pick(
+            (
+                "Sözlük",
+                "İsimler, projeler, iç şakalar; konuşma tanıma bunları doğru yazsın.",
+            ),
+            (
+                "Vocabulary",
+                "Names, projects and in-jokes, so speech recognition spells them right.",
+            ),
+        ),
+        Key::OutputDir => pick(
+            ("Çıktı klasörü", "Dışa aktarılan shortların gittiği yer."),
+            ("Output folder", "Where exported shorts go."),
+        ),
+        Key::CaptionFont => pick(("Yazı tipi", ""), ("Font", "")),
+        Key::CaptionUppercase => pick(("Büyük harf", ""), ("Uppercase", "")),
+        Key::CaptionAccent => (t(K::BrandAccent), ""),
+        Key::Logo => (t(K::BrandLogo), ""),
+        Key::LogoCorner => pick(("Logo köşesi", ""), ("Logo corner", "")),
+        Key::EndCard => (t(K::BrandEndCard), ""),
+        Key::EndCardSeconds => pick(("Kapanış süresi", ""), ("End card length", "")),
+        Key::BubbleStyle => (t(K::BrandBubble), ""),
+        Key::Learn => pick(
+            (
+                "Kararlarından öğren",
+                "Onayladığın ve reddettiğin shortlardan sonrakileri nasıl keseceğini öğrenir.",
+            ),
+            (
+                "Learn from your decisions",
+                "Learns from approved and rejected shorts how to cut the next ones.",
+            ),
+        ),
+        Key::LearnFromNotes => pick(
+            (
+                "Ret notlarını Claude'a ilet",
+                "120 karaktere kadar notlar Claude'a kelimesi kelimesine gider.",
+            ),
+            (
+                "Pass rejection notes to Claude",
+                "Notes of up to 120 characters go to Claude word for word.",
+            ),
+        ),
+    }
+}
+
+pub fn effort(effort: LlmEffort) -> &'static str {
+    match effort {
+        LlmEffort::Auto => pick("Otomatik", "Auto"),
+        LlmEffort::Low => pick("Düşük", "Low"),
+        LlmEffort::Medium => pick("Orta", "Medium"),
+        LlmEffort::High => pick("Yüksek", "High"),
+        LlmEffort::XHigh => pick("Çok yüksek", "Very high"),
+        LlmEffort::Max => pick("En yüksek", "Highest"),
+    }
+}
+
+pub fn choice(key: Key, value: &'static str) -> &'static str {
+    let named = match key {
+        Key::Language => Language::parse(value).map(language),
+        Key::Profile => Profile::parse(value).map(profile),
+        Key::WhisperModel => WhisperModel::parse(value).map(whisper_model_name),
+        Key::Llm => Llm::parse(value).map(llm),
+        Key::LlmModel | Key::LlmFindModel => LlmModel::parse(value).map(llm_model),
+        Key::LlmEffort => LlmEffort::parse(value).map(effort),
+        _ => None,
+    };
+    named.unwrap_or(value)
+}
+
+/// Why a value typed for a setting of this kind was not taken.
+pub fn invalid(kind: Kind) -> String {
+    match kind {
+        Kind::Integer { min, max } => pick(
+            format!("{min} ile {max} arasında bir tam sayı gir."),
+            format!("Enter a whole number from {min} to {max}."),
+        ),
+        Kind::Seconds { min, max } => pick(
+            format!("{min} ile {max} saniye arasında bir süre gir."),
+            format!("Enter a length from {min} to {max} seconds."),
+        ),
+        Kind::Color => t(K::BrandAccentInvalid).into(),
+        Kind::Png => t(K::BrandLogoNotPng).into(),
+        _ => error(ErrorKind::InvalidSetting).into(),
+    }
+}
+
+pub fn profile_default(score: u8) -> String {
+    pick(
+        format!("Kanal tipinin eşiği: {score}"),
+        format!("The channel type's: {score}"),
+    )
 }
 
 pub fn profile_line(p: Profile) -> String {

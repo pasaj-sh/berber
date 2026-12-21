@@ -2,17 +2,18 @@ use std::rc::Rc;
 
 use gpui::{Context, Entity, FocusHandle, Focusable, Subscription, Window, div, prelude::*, px};
 
-use crate::components::button::{Button, Kind};
 use crate::components::frame;
 use crate::components::sidebar::Sidebar;
 use crate::components::title_bar::{self, TitleBar};
 use crate::data::{Data, Hub};
-use crate::i18n::{self, K};
+use crate::downloads::Downloads;
+use crate::i18n;
 use crate::screens::approved::{ApprovedEvent, ApprovedScreen};
 use crate::screens::brand::{BrandEvent, BrandScreen};
 use crate::screens::editor::{EditorEvent, EditorScreen};
 use crate::screens::processing::{ProcessingEvent, ProcessingScreen};
 use crate::screens::review::{ReviewEvent, ReviewScreen};
+use crate::screens::settings::{SettingsEvent, SettingsScreen};
 use crate::screens::setup::{SetupEvent, SetupScreen};
 use crate::screens::streams::{StreamsEvent, StreamsScreen};
 use crate::screens::{self, Screen};
@@ -28,6 +29,7 @@ pub struct Berber {
     editor: Entity<EditorScreen>,
     approved: Entity<ApprovedScreen>,
     brand: Entity<BrandScreen>,
+    settings: Entity<SettingsScreen>,
     setup: Entity<SetupScreen>,
     title_bar: Entity<TitleBar>,
     pending: usize,
@@ -52,7 +54,10 @@ impl Berber {
         let streams = cx.new(|cx| StreamsScreen::new(data.clone(), hub.clone(), window, cx));
         let processing = cx.new(|cx| ProcessingScreen::new(data.clone(), hub.clone(), cx));
         let review = cx.new(|cx| ReviewScreen::new(data.clone(), hub.clone(), window, cx));
-        let setup = cx.new(|cx| SetupScreen::new(data.clone(), hub.clone(), window, cx));
+        let downloads = cx.new(|_| Downloads::new(data.clone()));
+        let setup =
+            cx.new(|cx| SetupScreen::new(data.clone(), hub.clone(), downloads.clone(), window, cx));
+        let settings = cx.new(|cx| SettingsScreen::new(data.clone(), downloads, window, cx));
         let editor = cx.new(|cx| EditorScreen::new(data.clone(), cx));
         let approved = cx.new(|cx| ApprovedScreen::new(data.clone(), hub.clone(), window, cx));
         let brand = cx.new(|cx| BrandScreen::new(data.clone(), window, cx));
@@ -122,6 +127,16 @@ impl Berber {
                     }
                 },
             ),
+            cx.subscribe_in(
+                &settings,
+                window,
+                |this, _, event, window, cx| match event {
+                    SettingsEvent::LanguageChanged => this.relabel(window, cx),
+                    SettingsEvent::Changed => cx.notify(),
+                    SettingsEvent::OpenSetup => this.setup(0, window, cx),
+                    SettingsEvent::OpenBrand => this.navigate(Screen::Brand, window, cx),
+                },
+            ),
             cx.subscribe_in(&brand, window, |this, _, event, _, cx| match event {
                 BrandEvent::ShortsChanged => {
                     this.review.update(cx, |review, cx| review.reload(cx));
@@ -137,6 +152,7 @@ impl Berber {
             editor,
             approved,
             brand,
+            settings,
             setup,
             title_bar: cx.new(|cx| TitleBar::new(Screen::Streams, cx)),
             pending: 0,
@@ -183,6 +199,10 @@ impl Berber {
         self.navigate(Screen::Brand, window, cx);
     }
 
+    pub fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Screen::Settings, window, cx);
+    }
+
     pub fn show_framing(&mut self, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| editor.show_framing(cx));
     }
@@ -207,6 +227,9 @@ impl Berber {
         self.streams.update(cx, |streams, cx| streams.relabel(cx));
         self.review.update(cx, |review, cx| review.relabel(cx));
         self.brand.update(cx, |brand, cx| brand.relabel(cx));
+        self.settings
+            .update(cx, |settings, cx| settings.relabel(cx));
+        self.setup.update(cx, |setup, cx| setup.relabel(cx));
         self.title_bar.update(cx, |_, cx| cx.notify());
         self.set_title(window);
         window.refresh();
@@ -274,6 +297,10 @@ impl Berber {
                 self.brand.update(cx, |brand, cx| brand.open(cx));
                 window.focus(&self.focus, cx);
             }
+            Screen::Settings => {
+                self.settings.update(cx, |settings, cx| settings.open(cx));
+                window.focus(&self.focus, cx);
+            }
             _ => window.focus(&self.focus, cx),
         }
         cx.notify();
@@ -327,15 +354,7 @@ impl Render for Berber {
             Screen::Editor => self.editor.clone().into_any_element(),
             Screen::Approved => self.approved.clone().into_any_element(),
             Screen::Brand => self.brand.clone().into_any_element(),
-            Screen::Settings => screens::coming_soon(Screen::Settings)
-                .child(
-                    div().child(
-                        Button::new("setup-again", i18n::t(K::SetupAgain), Kind::Outline)
-                            .small()
-                            .on_click(cx.listener(|this, _, window, cx| this.setup(0, window, cx))),
-                    ),
-                )
-                .into_any_element(),
+            Screen::Settings => self.settings.clone().into_any_element(),
             other => screens::coming_soon(other).into_any_element(),
         };
         let body = self.root(window).child(if title_row {
