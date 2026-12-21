@@ -40,7 +40,7 @@ topic label in {language}, the kind (one of: {kinds}), a 1-10 score for how good
 {short_min}-{short_max} second short could be cut from it, and a one-sentence reason in \
 {language}. Only segments scoring 6 or more matter, but do not skip a stretch where the \
 streamer talks about something: give it a score instead, however low. You may leave out only \
-long stretches without real talk.";
+long stretches with neither real talk nor a ** loud or chat burst line.";
 
 pub(super) const PICK: &str = "\
 You cut vertical short videos (YouTube Shorts, TikTok, Instagram Reels) from a livestream. \
@@ -67,7 +67,8 @@ starts on the chat message being answered), never in the middle of a sentence. T
 message itself is shown on screen separately.
 - End right after the sentence that completes the thought: a finished sentence, not one that \
 trails off (\"...\", \"çünkü hani...\", \"so yeah...\"). If the thought only completes a bit \
-later, end later. Never stop in the middle of a sentence or a topic.
+later, end later. When a wordless reaction follows it (a laugh, a scream: a ** loud line right \
+after), end when that reaction is over instead; the line gives its start and length. Never stop in the middle of a sentence or a topic.
 - Prefer ONE continuous range. Jump cuts make a short hard to watch. Use a second range only \
 to skip a long tangent or interruption (10 seconds or more), never more than 2 ranges, and \
 never join parts more than 90 seconds apart. Do not cut out short pauses or filler words: \
@@ -100,10 +101,11 @@ in {language}; lines may be in Turkish, English or a mix of both.
 Question: {follow} If the moment continues after the short ends, the short is incomplete.
 
 If it is complete, return complete=true and the same ranges. If not, return the ranges that \
-contain the whole moment: extend the end to the sentence where it finishes, and if there is \
+contain the whole moment: extend the end to the sentence where it finishes, or to the end of \
+the wordless reaction after it (a ** loud line), and if there is \
 an unrelated tangent in between (10 seconds or more), skip it with a second range. At most 2 \
 ranges, at most {short_max} seconds in total; ranges start at the start of a line and end at \
-the end of a line, as H:MM:SS.s. Never cut in the middle of a sentence. The reason is one \
+the end of a line or of a loud stretch, as H:MM:SS.s. Never cut in the middle of a sentence. The reason is one \
 sentence in {language}.";
 
 pub(super) const CHAT: &str = "\

@@ -70,6 +70,9 @@ pub struct Spec {
     pub short_s: (f64, f64),
     /// Shorter than this, a cut is dropped.
     pub hard_min_s: f64,
+    /// How much wordless build-up a short may start with, in seconds. Where the picture carries
+    /// the moment it sets the scene; where talk does, it is a slow start.
+    pub lead_s: f64,
     /// Transcript shown before and after a candidate when cutting it.
     pub context_s: (f64, f64),
     /// Candidates below this, signals included, are not cut.

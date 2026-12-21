@@ -113,7 +113,10 @@ impl Stage for Moments {
 
         let words = moments::words(&segments);
         let timeline = Timeline::new(moments::lines(&words, LINE_S), &messages, Some(&signals));
-        let total = words.last().map_or(0.0, |w| w.end);
+        let total = words
+            .last()
+            .map_or(0.0, |w| w.end)
+            .max(signals.last_event());
         let windows = moments::windows(total, WINDOW_S, OVERLAP_S);
 
         let system = spec.find_system(&language);
@@ -166,7 +169,7 @@ impl Stage for Moments {
                     spend: Spend::default(),
                 };
                 let words = timeline.words(start, end);
-                if words == 0 {
+                if words == 0 && !signals.lively(start, end) {
                     return Ok(part);
                 }
                 let context = format!(

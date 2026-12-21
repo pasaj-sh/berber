@@ -231,6 +231,18 @@ impl Signals {
             .collect()
     }
 
+    /// When the last loud stretch or chat burst ends.
+    pub fn last_event(&self) -> f64 {
+        let loud = self.loud().last().map_or(0.0, |l| l.end);
+        self.bursts().last().map_or(0.0, |b| b.end).max(loud)
+    }
+
+    /// Whether anything loud or a chat burst starts between `start` and `end`.
+    pub fn lively(&self, start: f64, end: f64) -> bool {
+        let within = |at: f64| (start..=end).contains(&at);
+        self.loud().iter().any(|l| within(l.start)) || self.bursts().iter().any(|b| within(b.start))
+    }
+
     /// The signal lines shown among the transcript between `start` and `end`, each at its time.
     pub fn markers(&self, start: f64, end: f64) -> Vec<(f64, String)> {
         let within = |at: f64| (start..=end).contains(&at);
@@ -491,6 +503,9 @@ mod tests {
         );
         assert_eq!(texts[2], "no speech for 60 s");
         assert!(signals.markers(500.0, 600.0).is_empty());
+        assert_eq!(signals.last_event(), 320.0);
+        assert!(signals.lively(190.0, 210.0) && signals.lively(290.0, 310.0));
+        assert!(!signals.lively(400.0, 600.0), "silence is not an event");
 
         let gaming = crate::settings::Profile::Gaming.spec().weights;
         let software = crate::settings::Profile::Software.spec().weights;

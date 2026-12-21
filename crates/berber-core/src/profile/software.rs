@@ -40,6 +40,7 @@ to a different topic for good. A complete topic is worth more than a short one."
     segment_s: (30.0, 300.0),
     short_s: (25.0, 180.0),
     hard_min_s: 15.0,
+    lead_s: 0.0,
     context_s: (45.0, 180.0),
     find_min_score: 6.0,
     min_score: 7,

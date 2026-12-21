@@ -7,7 +7,7 @@ use super::{Stage, StageContext};
 use crate::chat::ChatMessage;
 use crate::learn::Learned;
 use crate::llm::{Effort, Image, Llm, Request, Structured, schema_for};
-use crate::moments::cut::{self, Ranges};
+use crate::moments::cut::{self, Ranges, Sound};
 use crate::moments::parts::{self, Parts};
 use crate::moments::{self, Candidate, Candidates, Timeline, Word, clock, parse_clock};
 use crate::profile::{CHAT_INSTRUCTION, CHECK_INSTRUCTION, PICK_INSTRUCTION, Spec};
@@ -159,6 +159,17 @@ struct Material<'a> {
     chat: &'a [ChatMessage],
     /// Loud stretches, whose silence is not dead air.
     loud: Vec<(f64, f64)>,
+}
+
+impl Material<'_> {
+    fn land(&self, asked: &[(f64, f64)]) -> Ranges {
+        let sound = Sound {
+            loud: &self.loud,
+            lead_s: self.spec.lead_s,
+            max_s: self.spec.short_s.1,
+        };
+        cut::land(asked, self.words, sound)
+    }
 }
 
 #[derive(Default)]
@@ -497,7 +508,7 @@ fn cut_candidate(
         let proposed = parse_ranges(&clip.ranges)
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| vec![(candidate.start, candidate.end)]);
-        let proposed = cut::tidy(&cut::snap(&proposed, material.words), material.words);
+        let proposed = material.land(&proposed);
         let trimmed = cut::without_dead_air(&proposed, material.words, &material.loud);
         if !trimmed.is_empty() && !cut::same_ranges(&trimmed, &proposed) {
             let kept: Vec<String> = trimmed
@@ -526,9 +537,9 @@ fn cut_candidate(
     let Some(ranges) = parse_ranges(&clip.ranges) else {
         return dropped(cut, "unreadable ranges".into());
     };
-    let ranges = cut::tidy(&cut::snap(&ranges, material.words), material.words);
+    let ranges = material.land(&ranges);
     if ranges.is_empty() {
-        return dropped(cut, "no speech in the ranges".into());
+        return dropped(cut, "nothing said or loud in the ranges".into());
     }
     let (ranges, extended) = complete(
         llm,
@@ -639,7 +650,7 @@ fn complete(
     let Some(longer) = parse_ranges(&answer.value.ranges) else {
         return Ok((ranges, false));
     };
-    let longer = cut::tidy(&cut::snap(&longer, material.words), material.words);
+    let longer = material.land(&longer);
     let breaks_rules = longer
         .first()
         .is_none_or(|first| first.0 > start + CHECK_START_SLACK_S)
@@ -1293,6 +1304,20 @@ mod tests {
         let (_, _, system) = calls.iter().find(|(_, kind, _)| *kind == "find").unwrap();
         assert!(system.contains("chat burst"), "{system}");
         assert!(system.contains("in Turkish"), "{system}");
+    }
+
+    #[test]
+    fn a_stream_without_words_is_read_when_chat_reacts() {
+        let setup = Setup::new();
+        transcript::write(&setup.paths.transcript_path(setup.id), &[]).unwrap();
+        assert_eq!(setup.run(), Outcome::Done);
+        assert!(setup.kinds().contains(&(LlmModel::Haiku5_5, "find")));
+
+        let setup = Setup::new();
+        transcript::write(&setup.paths.transcript_path(setup.id), &[]).unwrap();
+        chat::write(&setup.paths.chat_path(setup.id), &[]).unwrap();
+        assert_eq!(setup.run(), Outcome::Done);
+        assert!(setup.kinds().is_empty(), "nothing happens, nothing asked");
     }
 
     #[test]

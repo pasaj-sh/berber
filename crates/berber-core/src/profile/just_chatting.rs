@@ -40,6 +40,7 @@ punchline or the reaction to it. Do not stop before the payoff.
     segment_s: (20.0, 300.0),
     short_s: (20.0, 150.0),
     hard_min_s: 12.0,
+    lead_s: 0.0,
     context_s: (45.0, 120.0),
     find_min_score: 6.0,
     min_score: 7,

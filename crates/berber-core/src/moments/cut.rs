@@ -141,13 +141,18 @@ pub fn tidy(ranges: &[(f64, f64)], words: &[Word]) -> Ranges {
         });
     }
 
-    let mut merged: Ranges = vec![tidied[0]];
-    for &(start, end) in &tidied[1..] {
-        let previous = merged.last_mut().expect("starts with one");
-        if start - previous.1 < MIN_GAP_S {
-            previous.1 = previous.1.max(end);
-        } else {
-            merged.push((start, end));
+    join(&tidied)
+}
+
+/// Joins parts less than [`MIN_GAP_S`] apart and rounds times to hundredths.
+fn join(ranges: &[(f64, f64)]) -> Ranges {
+    let mut merged: Ranges = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges {
+        match merged.last_mut() {
+            Some(previous) if start - previous.1 < MIN_GAP_S => {
+                previous.1 = previous.1.max(end);
+            }
+            _ => merged.push((start, end)),
         }
     }
     let hundredths = |value: f64| (value * 100.0).round() / 100.0;
@@ -155,6 +160,96 @@ pub fn tidy(ranges: &[(f64, f64)], words: &[Word]) -> Ranges {
         .into_iter()
         .map(|(start, end)| (hundredths(start), hundredths(end)))
         .collect()
+}
+
+/// A loud stretch starting this soon after a cut is the reaction to it.
+const REACTION_WITHIN_S: f64 = 2.0;
+/// A reaction is followed at most this long past where the cut was asked to end.
+const REACTION_MAX_S: f64 = 6.0;
+/// Air left after a reaction, so a laugh is not cut off dead.
+const BREATH_S: f64 = 0.5;
+/// Room left between a reaction and the word next to it.
+const WORD_GAP_S: f64 = 0.05;
+
+/// What besides words decides where a cut lands.
+#[derive(Debug, Clone, Copy)]
+pub struct Sound<'a> {
+    /// Loud stretches: laughs, screams, big reactions.
+    pub loud: &'a [(f64, f64)],
+    /// How much of the wordless build-up asked for before the first word is kept.
+    pub lead_s: f64,
+    /// Sound is only added while the short stays within this.
+    pub max_s: f64,
+}
+
+/// Moves asked ranges onto sentence boundaries, as [`snap`] and [`tidy`] do, without losing
+/// what happens around the words: the laugh after a punchline and the build-up before a play.
+/// Both only grow into wordless time, so a cut still never lands inside a sentence. A range
+/// with no words in it is kept if something loud happens there, and dropped otherwise.
+pub fn land(asked: &[(f64, f64)], words: &[Word], sound: Sound<'_>) -> Ranges {
+    let mut spoken = Vec::with_capacity(asked.len());
+    let mut landed = Vec::with_capacity(asked.len());
+    for &(start, end) in asked {
+        let base = tidy(&snap(&[(start, end)], words), words).first().copied();
+        let Some((from, to)) = base else {
+            if sound.loud.iter().any(|&(a, b)| a < end && b > start) {
+                let range = (start, reaction_end(start, end, end, words, sound.loud));
+                spoken.push(range);
+                landed.push(range);
+            }
+            continue;
+        };
+        spoken.push((from, to));
+        landed.push((
+            build_up_start(from, start, words, sound),
+            reaction_end(from, to, end, words, sound.loud),
+        ));
+    }
+    let mut landed = join(&landed);
+    if let (Some(&(from, _)), Some(&(_, to))) = (spoken.first(), spoken.last()) {
+        let over = (duration(&landed) - sound.max_s).max(0.0);
+        if let Some(last) = landed.last_mut() {
+            last.1 = (last.1 - over).max(to.min(last.1));
+        }
+        let over = (duration(&landed) - sound.max_s).max(0.0);
+        if let Some(first) = landed.first_mut() {
+            first.0 = (first.0 + over).min(from.max(first.0));
+        }
+    }
+    join(&landed)
+}
+
+/// Where a cut of `from..to` that was asked to end at `asked` ends once the reaction after it
+/// has landed: before the next word at the latest.
+fn reaction_end(from: f64, to: f64, asked: f64, words: &[Word], loud: &[(f64, f64)]) -> f64 {
+    let next = words
+        .iter()
+        .map(|w| w.start)
+        .find(|&start| start >= to - 0.3)
+        .unwrap_or(f64::INFINITY);
+    loud.iter()
+        .filter(|&&(a, b)| a < next && a <= asked.max(to) + REACTION_WITHIN_S && b > from)
+        .map(|&(a, b)| b.min(asked.max(to).max(a) + REACTION_MAX_S) + BREATH_S)
+        .fold(to, f64::max)
+        .min((next - WORD_GAP_S).max(to))
+}
+
+/// Where a cut whose words start at `from` starts when it was asked to start at `asked`: some
+/// of the build-up is kept, and anything loud in it, but no word of the sentence before.
+fn build_up_start(from: f64, asked: f64, words: &[Word], sound: Sound<'_>) -> f64 {
+    let previous = words
+        .iter()
+        .map(|w| w.end)
+        .take_while(|&end| end <= from + 0.15)
+        .last()
+        .unwrap_or(0.0);
+    let start = sound
+        .loud
+        .iter()
+        .filter(|&&(a, b)| b > asked && a < from)
+        .map(|&(a, _)| a - BREATH_S)
+        .fold(from - sound.lead_s, f64::min);
+    start.max(asked).max(previous + WORD_GAP_S).min(from)
 }
 
 /// A cut running over `max_s` ends earlier instead: at the last sentence end that fits, if
@@ -378,6 +473,123 @@ mod tests {
             without_dead_air(&[(9.8, 18.0)], &talk, &[]),
             [(9.8, 18.0)],
             "a pause shorter than a jump cut is worth stays"
+        );
+    }
+
+    const QUIET: Sound<'static> = Sound {
+        loud: &[],
+        lead_s: 0.0,
+        max_s: 90.0,
+    };
+
+    /// A line, 2.6 s of silence, room for a laugh, and a new topic at 125 s.
+    fn punchline() -> Vec<Word> {
+        let mut words = sentence(100.0, "Dur dur dur şimdi bak.");
+        words.extend(sentence(103.0, "Bunu kesin geçiyorum izle beni."));
+        words.extend(sentence(125.0, "Neyse devam edelim."));
+        words
+    }
+
+    #[test]
+    fn the_laugh_after_a_punchline_stays_in() {
+        let words = punchline();
+        let sound = Sound {
+            loud: &[(108.0, 114.0)],
+            ..QUIET
+        };
+        assert_eq!(land(&[(100.0, 114.0)], &words, QUIET), [(99.85, 105.7)]);
+        assert_eq!(land(&[(100.0, 114.0)], &words, sound), [(99.85, 114.5)]);
+        assert_eq!(
+            land(&[(100.0, 105.4)], &words, sound),
+            [(99.85, 105.7)],
+            "2.6 s later is not a reaction to a cut that ended before it"
+        );
+        let soon = Sound {
+            loud: &[(106.5, 110.0)],
+            ..QUIET
+        };
+        assert_eq!(
+            land(&[(100.0, 105.4)], &words, soon),
+            [(99.85, 110.5)],
+            "a laugh right after the asked end is"
+        );
+        let endless = Sound {
+            loud: &[(108.0, 124.0)],
+            ..QUIET
+        };
+        assert_eq!(land(&[(100.0, 110.0)], &words, endless), [(99.85, 116.5)]);
+    }
+
+    #[test]
+    fn a_reaction_never_runs_into_the_next_sentence() {
+        let mut words = sentence(100.0, "Bunu kesin geçiyorum izle.");
+        words.extend(sentence(104.0, "Sonra başka bir konu"));
+        let sound = Sound {
+            loud: &[(102.5, 106.0)],
+            ..QUIET
+        };
+        assert_eq!(land(&[(100.0, 102.0)], &words, sound), [(99.85, 103.95)]);
+        let later = Sound {
+            loud: &[(104.0, 106.0)],
+            ..QUIET
+        };
+        assert_eq!(
+            land(&[(100.0, 102.0)], &words, later),
+            [(99.85, 102.2)],
+            "loud talk is not a reaction"
+        );
+    }
+
+    #[test]
+    fn the_build_up_is_kept_where_asked_for() {
+        let words = punchline();
+        let lead = Sound {
+            lead_s: 5.0,
+            ..QUIET
+        };
+        assert_eq!(land(&[(90.0, 105.5)], &words, QUIET), [(99.85, 105.7)]);
+        assert_eq!(land(&[(90.0, 105.5)], &words, lead), [(94.85, 105.7)]);
+        assert_eq!(land(&[(98.0, 105.5)], &words, lead), [(98.0, 105.7)]);
+        let scream = Sound {
+            loud: &[(93.0, 96.0)],
+            ..QUIET
+        };
+        assert_eq!(land(&[(90.0, 105.5)], &words, scream), [(92.5, 105.7)]);
+        assert_eq!(
+            land(&[(120.0, 126.5)], &words, lead)[0].0,
+            120.0,
+            "not before the asked start"
+        );
+    }
+
+    #[test]
+    fn a_wordless_range_needs_something_loud() {
+        let words = punchline();
+        assert!(land(&[(107.0, 120.0)], &words, QUIET).is_empty());
+        let sound = Sound {
+            loud: &[(108.0, 114.0)],
+            ..QUIET
+        };
+        assert_eq!(land(&[(107.0, 113.0)], &words, sound), [(107.0, 114.5)]);
+        assert_eq!(land(&[(107.0, 113.0)], &[], sound), [(107.0, 114.5)]);
+    }
+
+    #[test]
+    fn sound_never_pushes_a_short_over_the_limit() {
+        let words = punchline();
+        let sound = |max_s| Sound {
+            loud: &[(108.0, 114.0)],
+            lead_s: 5.0,
+            max_s,
+        };
+        let asked = [(95.0, 114.0)];
+        assert_eq!(land(&asked, &words, sound(90.0)), [(95.0, 114.5)]);
+        assert_eq!(land(&asked, &words, sound(15.0)), [(95.0, 110.0)]);
+        assert_eq!(land(&asked, &words, sound(8.0)), [(97.7, 105.7)]);
+        assert_eq!(
+            land(&asked, &words, sound(3.0)),
+            [(99.85, 105.7)],
+            "the words themselves are left to `fit`"
         );
     }
 
