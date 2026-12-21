@@ -28,7 +28,9 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit
 fi
 
-binary="$(realpath "${1:-$root/target/release/berber-app}")"
+default="$root/target/release/berber-app"
+[ -x "$root/berber-app" ] && default="$root/berber-app"
+binary="$(realpath "${1:-$default}")"
 [ -x "$binary" ] || { echo "no berber-app at $binary; build it or pass its path" >&2; exit 1; }
 
 install -Dm644 "$root/assets/berber-app-icon.svg" "$data/icons/hicolor/scalable/apps/$id.svg"

@@ -163,7 +163,7 @@ pub fn measure(
     }
     let mut spans = Vec::new();
     for (start, end) in stretches(ranges, source_duration) {
-        let out = Command::new(ffmpeg)
+        let out = crate::tools::no_window(&mut Command::new(ffmpeg))
             .args(["-v", "error", "-nostdin", "-ss", &format!("{start:.3}")])
             .args(["-t", &format!("{:.3}", end - start), "-i"])
             .arg(audio)

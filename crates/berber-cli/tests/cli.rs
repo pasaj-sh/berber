@@ -36,11 +36,17 @@ fn add_list_config_remove() {
 
     let paths = stdout(home, &["paths"]);
     assert!(
-        paths.contains(&home.join("data/berber.db").display().to_string()),
+        paths.contains(&home.join("data").join("berber.db").display().to_string()),
         "{paths}"
     );
     assert!(
-        paths.contains(&home.join("config/config.toml").display().to_string()),
+        paths.contains(
+            &home
+                .join("config")
+                .join("config.toml")
+                .display()
+                .to_string()
+        ),
         "{paths}"
     );
 

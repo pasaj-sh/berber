@@ -1,0 +1,13 @@
+name: Linux build dependencies
+description: Installs the system packages GPUI, cpal and whisper.cpp build against.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          clang cmake pkg-config \
+          libasound2-dev libfontconfig-dev libfreetype-dev \
+          libwayland-dev libx11-xcb-dev libxcb1-dev \
+          libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev

@@ -370,8 +370,18 @@ impl Tools {
     }
 }
 
+/// Keeps a console tool from opening a console window of its own when berber has none.
+pub fn no_window(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(command, CREATE_NO_WINDOW);
+    command
+}
+
+#[cfg(windows)]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 pub fn version(tool: Tool, path: &Path) -> Option<String> {
-    let output = Command::new(path)
+    let output = no_window(&mut Command::new(path))
         .arg(tool.version_arg())
         .stdin(Stdio::null())
         .stderr(Stdio::null())

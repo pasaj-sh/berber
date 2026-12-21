@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
+use berber_core::tools::no_window;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use gpui::RenderImage;
 
@@ -25,7 +26,7 @@ pub struct VideoInfo {
 }
 
 pub fn probe(ffprobe: &Path, path: &Path) -> Result<VideoInfo> {
-    let out = Command::new(ffprobe)
+    let out = no_window(&mut Command::new(ffprobe))
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
         .arg("stream=width,height,r_frame_rate:format=duration")
         .args(["-of", "default=nw=1"])
@@ -48,7 +49,7 @@ pub fn probe(ffprobe: &Path, path: &Path) -> Result<VideoInfo> {
         let (n, d) = r.split_once('/').unwrap_or((&r, "1"));
         n.parse::<f64>()? / d.parse::<f64>()?
     };
-    let audio = Command::new(ffprobe)
+    let audio = no_window(&mut Command::new(ffprobe))
         .args(["-v", "error", "-select_streams", "a"])
         .args(["-show_entries", "stream=index", "-of", "csv=p=0"])
         .arg(path)
@@ -351,7 +352,7 @@ fn spawn_video(ffmpeg: &Path, request: &Request<'_>, start: f64) -> Result<Video
     let (w, h) = request.size;
     let fps = request.info.fps;
     let filter = request.picture.filter((w, h));
-    let mut child = Command::new(ffmpeg)
+    let mut child = no_window(&mut Command::new(ffmpeg))
         .args(["-nostdin", "-loglevel", "error"])
         .args(["-ss", &format!("{start:.3}")])
         .args(["-t", &format!("{:.3}", (request.end - start).max(0.0))])
@@ -459,7 +460,7 @@ fn open_audio(
     let (rate, channels) = (config.sample_rate, config.channels as usize);
     let start = request.start;
 
-    let mut child = Command::new(ffmpeg)
+    let mut child = no_window(&mut Command::new(ffmpeg))
         .args(["-nostdin", "-loglevel", "error"])
         .args(["-ss", &format!("{start:.3}")])
         .args(["-t", &format!("{:.3}", (request.end - start).max(0.0))])

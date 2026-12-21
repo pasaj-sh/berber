@@ -446,14 +446,23 @@ mod tests {
         assert_eq!(store.waiting_streams().unwrap(), ids);
     }
 
-    fn started(events: &Receiver<Event>) -> Vec<i64> {
+    /// The streams that start: waits up to ten seconds for each of the first `expected`,
+    /// then until nothing more happens for a moment.
+    fn started(events: &Receiver<Event>, expected: usize) -> Vec<i64> {
         let mut started = Vec::new();
-        while let Ok(event) = events.recv_timeout(Duration::from_millis(300)) {
+        loop {
+            let wait = if started.len() < expected {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_millis(300)
+            };
+            let Ok(event) = events.recv_timeout(wait) else {
+                return started;
+            };
             if let Event::StageStarted { stream_id, .. } = event {
                 started.push(stream_id);
             }
         }
-        started
     }
 
     #[test]
@@ -468,14 +477,14 @@ mod tests {
         let pipeline = Pipeline::new(vec![fake("a", &log, |_| Ok(()))]);
 
         let (worker, events) = Worker::spawn_auto(paths.clone(), pipeline).unwrap();
-        assert_eq!(started(&events), [ids[0], ids[3]]);
+        assert_eq!(started(&events, 2), [ids[0], ids[3]]);
         let status = |id| store.stream(id).unwrap().unwrap().status;
         assert_eq!(status(ids[0]), StreamStatus::Done);
         assert_eq!(status(ids[2]), StreamStatus::Queued);
         assert_eq!(status(ids[3]), StreamStatus::Done);
 
         assert!(worker.enqueue(ids[2]));
-        assert_eq!(started(&events), [ids[2]]);
+        assert_eq!(started(&events, 1), [ids[2]]);
         worker.shutdown();
     }
 
@@ -508,7 +517,7 @@ mod tests {
         assert!(matches!(seen[1], Event::StreamFailed { stream_id, .. } if stream_id == ids[0]));
         assert!(worker.cancel(ids[2]), "waiting in the database");
         assert!(worker.cancel(ids[1]));
-        assert!(started(&events).is_empty());
+        assert!(started(&events, 0).is_empty());
         drop(gate_tx);
         worker.shutdown();
 

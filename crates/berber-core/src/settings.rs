@@ -745,7 +745,13 @@ mod tests {
 
         let loaded = Settings::load(&path).unwrap();
         assert_eq!(loaded, settings);
-        assert_eq!(loaded.get("output_dir").unwrap(), "/tmp/shorts");
+        assert_eq!(
+            loaded.get("output_dir").unwrap(),
+            std::path::absolute("/tmp/shorts")
+                .unwrap()
+                .display()
+                .to_string()
+        );
         assert_eq!(
             loaded.get("vocabulary").unwrap(),
             "somestreamer, projeadi, botadi"

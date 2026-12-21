@@ -125,7 +125,7 @@ pub fn thumbnail(ffmpeg: &Path, paths: &Paths, stream_id: i64, position: i64) ->
     let mut failure = String::new();
     // A short shorter than the first try still has a first picture.
     for at in ["1", "0"] {
-        let out = Command::new(ffmpeg)
+        let out = crate::tools::no_window(&mut Command::new(ffmpeg))
             .args(["-nostdin", "-loglevel", "error", "-y", "-ss", at, "-i"])
             .arg(&video)
             .args(["-frames:v", "1", "-q:v", "4", "-vf"])

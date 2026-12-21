@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  GGML_NATIVE: "OFF"
+  # Newer glslc rejects some of the shaders the bundled whisper.cpp ships, which then go missing at link time.
+  VULKAN_SDK_VERSION: "1.4.328.1"
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.0.0-dev.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/linux-deps
+      - uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: ${{ env.VULKAN_SDK_VERSION }}
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+      - run: packaging/set-version.sh "$VERSION"
+      - run: cargo build --release --workspace --features berber-app/vulkan,berber-cli/vulkan
+      - name: Show whisper.cpp shaders that did not compile
+        if: failure()
+        run: find target/release/build -path '*whisper-rs-sys*' \( -name output -o -name stderr \) -exec grep -h -A12 'cannot compile' {} + | head -150
+      - name: Install appimagetool
+        run: |
+          curl -fsSL -o /usr/local/bin/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /usr/local/bin/appimagetool
+      - run: packaging/linux/package.sh "$VERSION" target/release
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+      - run: |
+          objdump -T target/release/berber-app target/release/berber | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: berber-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: packaging/set-version.sh "$VERSION"
+      - run: cargo build --release --workspace --features berber-app/metal,berber-cli/metal
+      - run: packaging/macos/package.sh "$VERSION" "${{ matrix.arch }}" target/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: berber-macos-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      CMAKE_GENERATOR: Ninja
+      RUSTFLAGS: -C target-feature=+crt-static
+      CMAKE_POLICY_DEFAULT_CMP0091: NEW
+      CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: ${{ env.VULKAN_SDK_VERSION }}
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+      - run: packaging/set-version.sh "$VERSION"
+      - run: cargo build --release --workspace --features berber-app/vulkan,berber-cli/vulkan
+        shell: pwsh
+      - name: Zip
+        shell: pwsh
+        run: |
+          $name = "berber-$env:VERSION-windows-x86_64"
+          New-Item -ItemType Directory -Force dist, "stage/$name" | Out-Null
+          Copy-Item target/release/berber-app.exe, target/release/berber.exe, README.md, LICENSE-MIT, LICENSE-APACHE "stage/$name"
+          Compress-Archive -Path "stage/$name" -DestinationPath "dist/$name.zip"
+      - name: Installer
+        shell: pwsh
+        run: |
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+            $env:PATH += ";${env:ProgramFiles(x86)}\Inno Setup 6"
+          }
+          iscc /Qp "/DAppVersion=$env:VERSION" "/DBinDir=$PWD\target\release" "/DOutDir=$PWD\dist" packaging\windows\berber.iss
+      - name: Check that only system DLLs are needed
+        run: |
+          deps="$(dumpbin //dependents target/release/berber-app.exe target/release/berber.exe)"
+          echo "$deps"
+          ! grep -iE 'msvcp|vcruntime' <<<"$deps"
+      - run: ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: berber-windows-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, linux, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Berber ${{ needs.version.outputs.version }}" --generate-notes

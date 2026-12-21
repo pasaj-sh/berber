@@ -527,7 +527,10 @@ pub(crate) fn own_process_group(command: &mut Command) {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(command, 0x0000_0200);
+    std::os::windows::process::CommandExt::creation_flags(
+        command,
+        0x0000_0200 | crate::tools::CREATE_NO_WINDOW,
+    );
 }
 
 fn tool_failed(tool: Tool, status: ExitStatus, stderr: &[u8]) -> Error {
