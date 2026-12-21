@@ -9,6 +9,7 @@ use crate::components::title_bar::{self, TitleBar};
 use crate::data::{Data, Hub};
 use crate::i18n::{self, K};
 use crate::screens::approved::{ApprovedEvent, ApprovedScreen};
+use crate::screens::brand::{BrandEvent, BrandScreen};
 use crate::screens::editor::{EditorEvent, EditorScreen};
 use crate::screens::processing::{ProcessingEvent, ProcessingScreen};
 use crate::screens::review::{ReviewEvent, ReviewScreen};
@@ -26,6 +27,7 @@ pub struct Berber {
     review: Entity<ReviewScreen>,
     editor: Entity<EditorScreen>,
     approved: Entity<ApprovedScreen>,
+    brand: Entity<BrandScreen>,
     setup: Entity<SetupScreen>,
     title_bar: Entity<TitleBar>,
     pending: usize,
@@ -53,6 +55,7 @@ impl Berber {
         let setup = cx.new(|cx| SetupScreen::new(data.clone(), hub.clone(), window, cx));
         let editor = cx.new(|cx| EditorScreen::new(data.clone(), cx));
         let approved = cx.new(|cx| ApprovedScreen::new(data.clone(), hub.clone(), window, cx));
+        let brand = cx.new(|cx| BrandScreen::new(data.clone(), window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&streams, window, |this, _, event, window, cx| match event {
                 StreamsEvent::OpenReview(id) => this.review(*id, window, cx),
@@ -119,6 +122,11 @@ impl Berber {
                     }
                 },
             ),
+            cx.subscribe_in(&brand, window, |this, _, event, _, cx| match event {
+                BrandEvent::ShortsChanged => {
+                    this.review.update(cx, |review, cx| review.reload(cx));
+                }
+            }),
         ];
         let mut berber = Self {
             data,
@@ -128,6 +136,7 @@ impl Berber {
             review,
             editor,
             approved,
+            brand,
             setup,
             title_bar: cx.new(|cx| TitleBar::new(Screen::Streams, cx)),
             pending: 0,
@@ -170,6 +179,10 @@ impl Berber {
         self.navigate(Screen::Approved, window, cx);
     }
 
+    pub fn brand(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Screen::Brand, window, cx);
+    }
+
     pub fn show_framing(&mut self, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| editor.show_framing(cx));
     }
@@ -193,6 +206,7 @@ impl Berber {
     fn relabel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.streams.update(cx, |streams, cx| streams.relabel(cx));
         self.review.update(cx, |review, cx| review.relabel(cx));
+        self.brand.update(cx, |brand, cx| brand.relabel(cx));
         self.title_bar.update(cx, |_, cx| cx.notify());
         self.set_title(window);
         window.refresh();
@@ -256,6 +270,10 @@ impl Berber {
                 let focus = self.editor.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
             }
+            Screen::Brand => {
+                self.brand.update(cx, |brand, cx| brand.open(cx));
+                window.focus(&self.focus, cx);
+            }
             _ => window.focus(&self.focus, cx),
         }
         cx.notify();
@@ -308,6 +326,7 @@ impl Render for Berber {
             Screen::Review => self.review.clone().into_any_element(),
             Screen::Editor => self.editor.clone().into_any_element(),
             Screen::Approved => self.approved.clone().into_any_element(),
+            Screen::Brand => self.brand.clone().into_any_element(),
             Screen::Settings => screens::coming_soon(Screen::Settings)
                 .child(
                     div().child(

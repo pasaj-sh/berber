@@ -1,4 +1,5 @@
 pub mod approved;
+pub mod brand;
 pub mod editor;
 pub mod processing;
 pub mod review;

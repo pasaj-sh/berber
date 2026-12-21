@@ -120,6 +120,16 @@ pub struct BrandKit {
     pub accent: String,
 }
 
+impl BrandKit {
+    pub fn from_settings(settings: &Settings) -> Self {
+        Self {
+            font: settings.caption_font,
+            uppercase: settings.caption_uppercase,
+            accent: settings.caption_accent.clone(),
+        }
+    }
+}
+
 impl Default for BrandKit {
     fn default() -> Self {
         Self {
@@ -232,6 +242,24 @@ pub struct EndCard {
     pub seconds: f64,
 }
 
+impl Logo {
+    pub fn from_settings(settings: &Settings) -> Option<Self> {
+        settings.logo.as_ref().map(|path| Self {
+            path: path.clone(),
+            corner: settings.logo_corner,
+        })
+    }
+}
+
+impl EndCard {
+    pub fn from_settings(settings: &Settings) -> Option<Self> {
+        (!settings.end_card.is_empty()).then(|| Self {
+            text: settings.end_card.clone(),
+            seconds: settings.end_card_seconds,
+        })
+    }
+}
+
 impl Edit {
     pub fn read(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path).map_err(Error::io(path))?;
@@ -320,6 +348,20 @@ impl Edit {
 
     pub fn look_index(&self, at: f64) -> usize {
         self.sections.iter().filter(|s| s.at <= at).count()
+    }
+
+    /// Takes the settings' brand kit: the captions' font, case and accent, the chat bubble's
+    /// style, the logo and the end card. The cut, the framing and the captions' words and
+    /// places stay. Returns whether anything changed.
+    pub fn apply_brand(&mut self, settings: &Settings) -> bool {
+        let before = self.clone();
+        self.captions.style = BrandKit::from_settings(settings);
+        if let Some(chat) = &mut self.chat {
+            chat.style = settings.bubble_style;
+        }
+        self.logo = Logo::from_settings(settings);
+        self.end_card = EndCard::from_settings(settings);
+        *self != before
     }
 }
 
@@ -436,24 +478,14 @@ pub fn generate(
             y: None,
             size: Size::Medium,
             highlight: Highlight::Color,
-            style: BrandKit {
-                font: settings.caption_font,
-                uppercase: settings.caption_uppercase,
-                accent: settings.caption_accent.clone(),
-            },
+            style: BrandKit::from_settings(settings),
             language: captions::language(segments, &stitch),
             cues: captions::cues(&words),
         },
         hook: None,
         chat,
-        logo: settings.logo.as_ref().map(|path| Logo {
-            path: path.clone(),
-            corner: settings.logo_corner,
-        }),
-        end_card: (!settings.end_card.is_empty()).then(|| EndCard {
-            text: settings.end_card.clone(),
-            seconds: settings.end_card_seconds,
-        }),
+        logo: Logo::from_settings(settings),
+        end_card: EndCard::from_settings(settings),
         censor: settings.censor,
     }
 }
@@ -855,6 +887,68 @@ pub(crate) mod tests {
         assert_eq!(plain.captions.style, BrandKit::default());
         assert_eq!((plain.logo, plain.end_card), (None, None));
         assert_eq!(plain.chat.unwrap().style, BubbleStyle::Twitch);
+    }
+
+    #[test]
+    fn the_brand_kit_goes_on_an_edit_without_touching_the_rest() {
+        let short = short(vec![(100.0, 110.0), (130.0, 140.0)]);
+        let mut edit = generate(
+            &short,
+            Path::new("/videos/vod.mp4"),
+            &framing(Layout::FaceScreen, Some(overlay())),
+            &Seen::default(),
+            &segments(),
+            &Settings::default(),
+        );
+        edit.ranges = vec![(101.0, 110.0), (130.0, 139.0)];
+        edit.layout = Layout::Screen;
+        edit.captions.position = Position::Top;
+        edit.captions.size = Size::Large;
+        edit.captions.cues[0].words[0].text = "Şimdi şimdi".into();
+        edit.captions.cues[0].emphasis = Some(1);
+        edit.hook = Some(Hook {
+            text: "Bir kanca".into(),
+            seconds: 3.0,
+        });
+        let mut before = edit.clone();
+        assert!(
+            !edit.apply_brand(&Settings::default()),
+            "already the settings'"
+        );
+
+        let settings = Settings {
+            caption_font: Font::Bricolage,
+            caption_uppercase: true,
+            caption_accent: "#00FF7F".into(),
+            logo: Some("/brand/logo.png".into()),
+            logo_corner: Corner::BottomLeft,
+            end_card: "Takip et".into(),
+            end_card_seconds: 3.0,
+            bubble_style: BubbleStyle::Kick,
+            censor: false,
+            ..Settings::default()
+        };
+        assert!(edit.apply_brand(&settings));
+        assert_eq!(edit.captions.style, BrandKit::from_settings(&settings));
+        assert_eq!(edit.chat.as_ref().unwrap().style, BubbleStyle::Kick);
+        assert_eq!(edit.logo, Logo::from_settings(&settings));
+        assert_eq!(edit.end_card.as_ref().unwrap().seconds, 3.0);
+
+        before.captions.style = edit.captions.style.clone();
+        before.chat.as_mut().unwrap().style = BubbleStyle::Kick;
+        before.logo = edit.logo.clone();
+        before.end_card = edit.end_card.clone();
+        assert_eq!(edit, before, "only the brand kit changed");
+        assert!(edit.censor, "censoring is not part of the brand kit");
+
+        assert!(edit.apply_brand(&Settings::default()));
+        assert_eq!((edit.logo.as_ref(), edit.end_card.as_ref()), (None, None));
+        edit.chat = None;
+        assert!(!edit.apply_brand(&Settings {
+            bubble_style: BubbleStyle::Plain,
+            ..Settings::default()
+        }));
+        assert_eq!(edit.chat, None);
     }
 
     #[test]

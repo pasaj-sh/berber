@@ -17,8 +17,8 @@ pub const RIM_FILE: &str = "round-rim.png";
 /// Each part fades its sound in and out this fast, so a cut does not click.
 const AUDIO_FADE_S: f64 = 0.02;
 const LOUDNESS: &str = "loudnorm=I=-14:TP=-1.5:LRA=11";
-const LOGO_W: u32 = 200;
-const LOGO_MARGIN: u32 = 40;
+pub const LOGO_W: u32 = 200;
+pub const LOGO_MARGIN: u32 = 40;
 const END_CARD_COLOR: &str = "0x111114";
 
 /// What the render needs to know about the video beyond the edit.

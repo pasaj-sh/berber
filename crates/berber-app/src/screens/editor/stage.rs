@@ -197,7 +197,7 @@ fn spots(editor: &Entity<EditorScreen>, composition: &Composition, scale: f32) -
         .collect()
 }
 
-pub(super) fn pieces(composition: &Composition) -> Vec<Piece> {
+pub(crate) fn pieces(composition: &Composition) -> Vec<Piece> {
     let crop = |b: CropBox| (b.x, b.y, b.w, b.h);
     let (w, h) = (f64::from(WIDTH), f64::from(HEIGHT));
     let mut pieces: Vec<Piece> = composition

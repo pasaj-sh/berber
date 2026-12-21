@@ -11,7 +11,7 @@ use crate::{Error, Result};
 /// Words are shown this much before Whisper says they start; its word times run a little late.
 pub const LEAD_S: f64 = 0.1;
 const HOOK_SIZE: u32 = 50;
-const END_SIZE: u32 = 88;
+pub const END_SIZE: u32 = 88;
 const WHITE: &str = "&H00FFFFFF";
 const BLACK: &str = "&H00000000";
 /// White as an inline color override, which takes no alpha.

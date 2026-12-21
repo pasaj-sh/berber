@@ -39,6 +39,7 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 enum Start {
     Streams,
     Approved,
+    Brand,
     Review(i64),
     /// The stream, the short, and whether to show its framing rather than its captions.
     Editor(i64, i64, bool),
@@ -49,7 +50,7 @@ enum Start {
 }
 
 impl Start {
-    /// `streams`, `approved`, `review:3`, `editor:3:12`, `framing:3:12`, `processing:3`,
+    /// `streams`, `approved`, `brand`, `review:3`, `editor:3:12`, `framing:3:12`, `processing:3`,
     /// `processing:3:start` or `setup:2`, as given in `BERBER_START_SCREEN`.
     fn parse(text: &str) -> Option<Self> {
         let mut parts = text.split(':');
@@ -69,6 +70,7 @@ impl Start {
         Some(match screen {
             "streams" => Self::Streams,
             "approved" => Self::Approved,
+            "brand" => Self::Brand,
             "review" => Self::Review(id()?),
             "editor" | "framing" => Self::Editor(
                 id()?,
@@ -97,7 +99,7 @@ fn main() -> Result<()> {
     let start = match std::env::var("BERBER_START_SCREEN") {
         Ok(text) => Start::parse(&text).ok_or_else(|| {
             anyhow::anyhow!(
-                "BERBER_START_SCREEN takes streams, approved, review:<stream>, editor:<stream>:<short>, \
+                "BERBER_START_SCREEN takes streams, approved, brand, review:<stream>, editor:<stream>:<short>, \
                  processing:<stream>[:start] or setup:<step>, not {text:?}"
             )
         })?,
@@ -149,6 +151,7 @@ fn main() -> Result<()> {
                     match start {
                         Start::Streams => {}
                         Start::Approved => berber.approved(window, cx),
+                        Start::Brand => berber.brand(window, cx),
                         Start::Review(id) => berber.review(id, window, cx),
                         Start::Editor(id, position, framing) => {
                             berber.edit(id, position, window, cx);
@@ -190,6 +193,7 @@ mod tests {
     fn start_screens_parse() {
         assert!(matches!(Start::parse("streams"), Some(Start::Streams)));
         assert!(matches!(Start::parse("approved"), Some(Start::Approved)));
+        assert!(matches!(Start::parse("brand"), Some(Start::Brand)));
         assert!(matches!(Start::parse("review:#3"), Some(Start::Review(3))));
         assert!(matches!(
             Start::parse("processing:5"),

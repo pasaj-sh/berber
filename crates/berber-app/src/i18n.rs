@@ -323,6 +323,57 @@ keys! {
     NothingApproved => "Henüz onaylanan short yok", "No approved shorts yet";
     NothingApprovedBody => "İncelemede onayladığın shortlar burada, dışa aktarılmaya hazır bekler.",
         "Shorts you approve in review wait here, ready to export.";
+
+    BrandIntro => "Bir kez ayarla, bütün short'larına uygulansın. Editörde tek tek değiştirebilirsin.",
+        "Set it once and every short gets it. You can still change each one in the editor.";
+    BrandCaptions => "Altyazı", "Captions";
+    BrandUppercase => "BÜYÜK HARF", "UPPERCASE";
+    BrandAccent => "Vurgu rengi", "Highlight color";
+    BrandAccentInvalid => "Renk #RRGGBB biçiminde olmalı, örneğin #FFE500.",
+        "The color must look like #RRGGBB, for example #FFE500.";
+    BrandLogo => "Logo", "Logo";
+    BrandLogoDrop => "Logonu buraya sürükle · PNG", "Drag your logo here · PNG";
+    BrandLogoChoose => "Dosya seç", "Choose a file";
+    BrandLogoChange => "Değiştir", "Change";
+    BrandLogoRemove => "Kaldır", "Remove";
+    BrandLogoPrompt => "Logo seç (PNG)", "Choose a logo (PNG)";
+    BrandLogoNotPng => "Logo bir PNG dosyası olmalı.", "The logo must be a PNG file.";
+    BrandLogoMissing => "Logo dosyası artık orada değil; render'da logo olmaz.",
+        "The logo file is no longer there; renders will have no logo.";
+    BrandLogoPickerFailed => "Dosya seçici açılamadı", "The file picker did not open";
+    BrandLogoOneFile => "Tek bir PNG dosyası bırak.", "Drop a single PNG file.";
+    BrandCorner => "Köşe", "Corner";
+    CornerTopLeft => "Sol üst", "Top left";
+    CornerTopRight => "Sağ üst", "Top right";
+    CornerBottomLeft => "Sol alt", "Bottom left";
+    CornerBottomRight => "Sağ alt", "Bottom right";
+    BrandBubble => "Chat balonu", "Chat bubble";
+    BrandBubbleBody => "Short bir chat sorusuna cevapsa soru videonun üstünde görünür.",
+        "When a short answers a chat question, the question shows over the video.";
+    BubbleTwitch => "Twitch", "Twitch";
+    BubbleKick => "Kick", "Kick";
+    BubblePlain => "Sade", "Plain";
+    BrandEndCard => "Kapanış ekranı", "End card";
+    BrandEndCardText => "Kartta yazacak", "Text on the card";
+    BrandEndCardDefault => "Takip etmeyi unutma", "Follow for more";
+    BrandEndCardLength => "Süre", "Length";
+    BrandPreviewShort => "Short", "Short";
+    BrandPreviewEnd => "Kapanış", "End card";
+    BrandEndCardOff => "Kapanış kartı kapalı", "End card off";
+    BrandSampleNone => "Henüz short yok; örnek bir kare gösteriliyor.",
+        "No shorts yet; showing a sample frame.";
+    BrandSampleCaption => "bunu canlı yayında deneyelim", "let's try this live on stream";
+    BrandSampleChat => "bu nasıl çalışıyor?", "how does this work?";
+    BrandApply => "Mevcut short'lara uygula", "Apply to existing shorts";
+    BrandApplyBody => "Kesim, altyazı metni ve yerleşim olduğu gibi kalır; yalnızca yazı tipi, harf, vurgu rengi, logo, chat balonu ve kapanış kartı değişir. Render kendiliğinden başlamaz.",
+        "The cut, caption text and layout stay as they are; only the font, case, highlight color, logo, chat bubble and end card change. Nothing renders on its own.";
+    BrandApplyPending => "Bekleyenler", "Pending";
+    BrandApplyApproved => "Bekleyenler ve onaylananlar", "Pending and approved";
+    BrandApplyUpToDate => "Seçilen short'ların hepsi güncel.", "Every chosen short is up to date.";
+    BrandApplyCounting => "Short'lar taranıyor…", "Looking through the shorts…";
+    BrandUndo => "Geri al", "Undo";
+    BrandUndone => "Geri alındı; short'lar eski hâline döndü.",
+        "Undone; the shorts are back as they were.";
 }
 
 pub fn t(key: K) -> &'static str {
@@ -1198,6 +1249,50 @@ pub fn error(kind: ErrorKind) -> &'static str {
             "The system keyring is not available.",
         ),
     }
+}
+
+pub fn card_seconds(seconds: f64) -> String {
+    let n = crate::format::score(seconds);
+    pick(format!("{n} sn"), format!("{n} s"))
+}
+
+pub fn end_card_note(seconds: f64) -> String {
+    let n = crate::format::score(seconds);
+    pick(
+        format!("Her short'un sonuna {n} saniyelik bir kart eklenir."),
+        format!("A {n}-second card goes at the end of every short."),
+    )
+}
+
+pub fn end_card_on(seconds: f64) -> String {
+    pick(
+        format!("Kapanış kartı açık · {}", card_seconds(seconds)),
+        format!("End card on · {}", card_seconds(seconds)),
+    )
+}
+
+pub fn brand_choice(label: &str, count: usize) -> String {
+    format!("{label} ({count})")
+}
+
+pub fn brand_apply_button(count: usize) -> String {
+    pick(
+        format!("{count} short'a uygula"),
+        match count {
+            1 => "Apply to 1 short".to_string(),
+            n => format!("Apply to {n} shorts"),
+        },
+    )
+}
+
+pub fn brand_applied(count: usize) -> String {
+    pick(
+        format!("{count} short güncellendi; yeniden render edilene kadar eski hâlleriyle kalırlar. Render'ı Onaylananlar ekranından ya da editörden başlatabilirsin."),
+        match count {
+            1 => "1 short updated; it keeps its old video until it is rendered again. Start the render from the Approved screen or the editor.".to_string(),
+            n => format!("{n} shorts updated; they keep their old videos until they are rendered again. Start the renders from the Approved screen or the editor."),
+        },
+    )
 }
 
 #[cfg(test)]

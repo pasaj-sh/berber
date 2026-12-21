@@ -5,6 +5,7 @@ use super::captions::{self, Cue, CueWord, Stitch, millis};
 use super::edit::{Edit, Look, MAX_Y, MIN_Y, Place, Section, Size};
 use crate::framing::{CropBox, Layout};
 use crate::moments::Ranges;
+use crate::settings::Settings;
 use crate::transcript::{self, Segment, Word};
 use crate::{Error, Paths, Result};
 
@@ -739,16 +740,68 @@ pub fn use_crops_in(
     face: Option<CropBox>,
     screen: Option<CropBox>,
 ) -> Result<Vec<Kept>> {
+    change_in(paths, stream_id, positions, |edit| {
+        edit.use_crops(layout, face, screen)
+    })
+}
+
+/// Puts the settings' brand kit on the shorts at `positions` that have an edit file, as
+/// [`Edit::apply_brand`] does; returns the files it changed as they were.
+pub fn apply_brand_in(
+    paths: &Paths,
+    stream_id: i64,
+    positions: &[i64],
+    settings: &Settings,
+) -> Result<Vec<Kept>> {
+    change_in(paths, stream_id, positions, |edit| {
+        edit.apply_brand(settings)
+    })
+}
+
+pub fn off_brand(
+    paths: &Paths,
+    stream_id: i64,
+    positions: &[i64],
+    settings: &Settings,
+) -> Vec<i64> {
+    positions
+        .iter()
+        .copied()
+        .filter(|&position| {
+            Edit::read(&paths.edit_path(stream_id, position))
+                .is_ok_and(|mut edit| edit.apply_brand(settings))
+        })
+        .collect()
+}
+
+/// Shorts without an edit file are left alone; when one cannot be changed, those already
+/// changed are put back.
+fn change_in(
+    paths: &Paths,
+    stream_id: i64,
+    positions: &[i64],
+    mut change: impl FnMut(&mut Edit) -> bool,
+) -> Result<Vec<Kept>> {
     let mut kept = Vec::new();
     for &position in positions {
         let path = paths.edit_path(stream_id, position);
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        let mut edit = Edit::read(&path)?;
-        if edit.use_crops(layout, face, screen) {
-            edit.write(&path)?;
-            kept.push(Kept { path, bytes });
+        let changed = Edit::read(&path).and_then(|mut edit| {
+            if change(&mut edit) {
+                edit.write(&path)?;
+                return Ok(true);
+            }
+            Ok(false)
+        });
+        match changed {
+            Ok(true) => kept.push(Kept { path, bytes }),
+            Ok(false) => {}
+            Err(err) => {
+                put_back(&kept)?;
+                return Err(err);
+            }
         }
     }
     Ok(kept)
@@ -1345,5 +1398,42 @@ mod tests {
         );
         session.edit.ranges = vec![(100.0, 99.0)];
         assert!(session.save(&path).is_err());
+    }
+
+    #[test]
+    fn the_brand_kit_goes_on_every_short_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::portable(dir.path());
+        let mut session = session();
+        session.set_text(0, "Şimdi bakalım neden");
+        session.save(&paths.edit_path(1, 1)).unwrap();
+        session.save(&paths.edit_path(1, 2)).unwrap();
+        let mine = std::fs::read(paths.edit_path(1, 1)).unwrap();
+        let settings = Settings {
+            caption_accent: "#53FC18".into(),
+            end_card: "Takip et".into(),
+            ..Settings::default()
+        };
+
+        assert_eq!(off_brand(&paths, 1, &[1, 2, 3], &settings), [1, 2]);
+        assert!(off_brand(&paths, 1, &[1, 2], &Settings::default()).is_empty());
+        let kept = apply_brand_in(&paths, 1, &[1, 3], &settings).unwrap();
+        assert_eq!(kept.len(), 1, "short 3 has no edit file");
+        assert!(!paths.edit_path(1, 3).exists());
+        assert_eq!(off_brand(&paths, 1, &[1, 2], &settings), [2]);
+        let edit = Edit::read(&paths.edit_path(1, 1)).unwrap();
+        assert_eq!(edit.captions.style.accent, "#53FC18");
+        assert_eq!(edit.captions.cues, session.cleaned().captions.cues);
+
+        put_back(&kept).unwrap();
+        assert_eq!(std::fs::read(paths.edit_path(1, 1)).unwrap(), mine);
+
+        std::fs::write(paths.edit_path(1, 2), "{}").unwrap();
+        assert!(apply_brand_in(&paths, 1, &[1, 2], &settings).is_err());
+        assert_eq!(
+            std::fs::read(paths.edit_path(1, 1)).unwrap(),
+            mine,
+            "put back when another short fails"
+        );
     }
 }

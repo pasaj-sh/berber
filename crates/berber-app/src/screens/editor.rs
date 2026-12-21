@@ -35,6 +35,7 @@ mod guides;
 mod stage;
 
 use stage::Grab;
+pub(crate) use stage::pieces;
 
 actions!(
     short_editor,
@@ -47,7 +48,7 @@ const NUDGE_S: f64 = 0.1;
 /// Seconds shown across the timeline at each zoom after the first, which fits the short.
 const ZOOMS: [f64; 2] = [30.0, 10.0];
 const HISTORY: usize = 200;
-const ACCENTS: [&str; 4] = ["#FFE500", "#53FC18", "#B794FF", "#FF4D4D"];
+pub(crate) const ACCENTS: [&str; 4] = ["#FFE500", "#53FC18", "#B794FF", "#FF4D4D"];
 const BARS: usize = 140;
 /// The rest of the window around the preview: title bar, header, timeline and controls.
 const PREVIEW_RESERVE: f32 = 450.;
@@ -157,7 +158,7 @@ impl Focusable for EditorScreen {
     }
 }
 
-fn hex(color: &str) -> u32 {
+pub(crate) fn hex(color: &str) -> u32 {
     u32::from_str_radix(color.trim_start_matches('#'), 16).unwrap_or(0xFFE500)
 }
 
@@ -1860,14 +1861,14 @@ fn tab(id: &'static str, key: K, on: bool) -> gpui::Stateful<gpui::Div> {
         .child(i18n::t(key))
 }
 
-fn font_family(font: Font) -> &'static str {
+pub(crate) fn font_family(font: Font) -> &'static str {
     match font {
         Font::Inter => theme::UI_FONT,
         Font::Bricolage => theme::HEADING_FONT,
     }
 }
 
-fn switch(on: bool) -> impl IntoElement {
+pub(crate) fn switch(on: bool) -> impl IntoElement {
     div()
         .mt(px(1.))
         .w(px(30.))
@@ -1924,7 +1925,7 @@ fn tool_button(
 
 type Listener = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static>;
 
-fn segments<L>(
+pub(crate) fn segments<L>(
     id: &'static str,
     choices: impl Iterator<Item = (&'static str, bool, L)>,
 ) -> impl IntoElement

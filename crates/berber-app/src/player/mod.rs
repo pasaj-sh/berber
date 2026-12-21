@@ -126,6 +126,8 @@ pub struct Player {
     /// Says the source is shown because there is no render yet.
     source_note: bool,
     compact: Option<(Pixels, Pixels)>,
+    /// A picture to look at, `compact` wide, with no controls.
+    still: bool,
     overlay: Option<Overlay>,
     segments: Vec<Segment>,
     ranges: Vec<(f64, f64)>,
@@ -189,6 +191,7 @@ impl Player {
             ranged: false,
             source_note: false,
             compact: None,
+            still: false,
             overlay: None,
             segments: Vec::new(),
             ranges: Vec::new(),
@@ -321,6 +324,11 @@ impl Player {
     /// the time under it.
     pub fn compact(&mut self, reserve: Pixels, width: Pixels) {
         self.compact = Some((reserve, width));
+    }
+
+    pub fn still(&mut self, width: Pixels) {
+        self.compact = Some((px(0.), width));
+        self.still = true;
     }
 
     pub fn set_looks(&mut self, looks: Vec<(f64, Vec<Piece>)>, cx: &mut Context<Self>) {
@@ -979,12 +987,15 @@ impl Render for Player {
             _ => None,
         };
 
-        let paused = !self.playing && self.path.is_some() && self.error.is_none();
+        let paused = !self.still && !self.playing && self.path.is_some() && self.error.is_none();
         let picture = div()
             .id("picture")
             .relative()
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
+            .when(!self.still, |picture| {
+                picture
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle(cx)))
+            })
             .w(width)
             .h(height)
             .flex_none()
@@ -1058,6 +1069,9 @@ impl Render for Player {
                     .child(error)
             }));
 
+        if self.still {
+            return div().child(picture);
+        }
         if self.compact.is_some() {
             return div()
                 .flex()
