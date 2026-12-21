@@ -16,6 +16,7 @@ mkdir -p "$dist"
 tree="$work/$name"
 install -Dm755 -t "$tree" "$bin/berber-app" "$bin/berber"
 install -Dm644 -t "$tree" "$root/README.md" "$root/LICENSE-MIT" "$root/LICENSE-APACHE"
+install -Dm644 -t "$tree/licenses" "$root"/crates/berber-core/assets/fonts/OFL-*.txt
 install -Dm644 -t "$tree/assets" "$root/assets/berber-app-icon.svg"
 install -Dm644 -t "$tree/assets/icons" "$root"/assets/icons/berber-*.png
 install -Dm644 -t "$tree/packaging/linux" "$root/packaging/linux/$id.desktop"
@@ -24,6 +25,7 @@ tar -C "$work" -czf "$dist/$name.tar.gz" "$name"
 
 app="$work/AppDir"
 install -Dm755 -t "$app/usr/bin" "$bin/berber-app" "$bin/berber"
+install -Dm644 -t "$app/usr/share/licenses/berber" "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root"/crates/berber-core/assets/fonts/OFL-*.txt
 install -Dm755 "$root/packaging/linux/AppRun" "$app/AppRun"
 install -Dm644 -t "$app/usr/share/applications" "$root/packaging/linux/$id.desktop"
 install -Dm644 "$root/assets/berber-app-icon.svg" "$app/usr/share/icons/hicolor/scalable/apps/$id.svg"

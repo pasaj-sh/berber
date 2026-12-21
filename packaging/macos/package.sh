@@ -16,6 +16,8 @@ app="$work/Berber.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin/berber-app" "$bin/berber" "$app/Contents/MacOS/"
 cp "$root/assets/icons/berber.icns" "$app/Contents/Resources/"
+mkdir "$app/Contents/Resources/licenses"
+cp "$root/LICENSE-MIT" "$root/LICENSE-APACHE" "$root"/crates/berber-core/assets/fonts/OFL-*.txt "$app/Contents/Resources/licenses/"
 cat >"$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

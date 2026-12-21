@@ -31,6 +31,7 @@ Source: "{#BinDir}\berber-app.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\berber.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\LICENSE-MIT"; DestDir: "{app}"
 Source: "{#Root}\LICENSE-APACHE"; DestDir: "{app}"
+Source: "{#Root}\crates\berber-core\assets\fonts\OFL-*.txt"; DestDir: "{app}\licenses"
 
 [Icons]
 Name: "{autoprograms}\Berber"; Filename: "{app}\berber-app.exe"

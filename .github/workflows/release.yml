@@ -127,6 +127,8 @@ jobs:
           $name = "berber-$env:VERSION-windows-x86_64"
           New-Item -ItemType Directory -Force dist, "stage/$name" | Out-Null
           Copy-Item target/release/berber-app.exe, target/release/berber.exe, README.md, LICENSE-MIT, LICENSE-APACHE "stage/$name"
+          New-Item -ItemType Directory "stage/$name/licenses" | Out-Null
+          Copy-Item crates/berber-core/assets/fonts/OFL-*.txt "stage/$name/licenses"
           Compress-Archive -Path "stage/$name" -DestinationPath "dist/$name.zip"
       - name: Installer
         shell: pwsh
