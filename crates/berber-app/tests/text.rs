@@ -12,7 +12,10 @@ const FONTS: [&[u8]; 3] = [
 ];
 
 fn main() {
-    let text = gpui_platform::current_platform(true).text_system();
+    // On Windows a headless platform never draws text, whatever the features; elsewhere it has
+    // the text system the app gets, and needs no display.
+    let headless = !cfg!(windows);
+    let text = gpui_platform::current_platform(headless).text_system();
     text.add_fonts(FONTS.map(Cow::Borrowed).to_vec())
         .expect("the bundled fonts load");
 
