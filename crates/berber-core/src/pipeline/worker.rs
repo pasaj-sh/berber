@@ -1,9 +1,10 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
-use super::{Cancel, Env, Event, Pipeline};
+use super::{Cancel, Env, Event, Outcome, Pipeline};
+use crate::store::JobStatus;
 use crate::{Failure, Paths, Result, Settings, Store, Tools};
 
 /// Runs queued streams through a [`Pipeline`] one at a time on a background thread.
@@ -16,6 +17,10 @@ struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     events: Sender<Event>,
+    paths: Paths,
+    stages: Vec<&'static str>,
+    /// Whether to start waiting streams from the database whenever the queue runs dry.
+    auto: bool,
 }
 
 #[derive(Default)]
@@ -23,17 +28,32 @@ struct State {
     queue: VecDeque<i64>,
     current: Option<(i64, Cancel)>,
     shutdown: bool,
+    /// Streams that could not be run at all, so picking them up again would only loop.
+    unrunnable: HashSet<i64>,
 }
 
 impl Worker {
     /// Opens its own database connection and puts work left `running` by an earlier crash back to `pending`.
     /// Settings are read again for each stream, so changes saved meanwhile apply to the next one.
     pub fn spawn(paths: Paths, pipeline: Pipeline) -> Result<(Self, Receiver<Event>)> {
+        Self::start(paths, pipeline, false)
+    }
+
+    /// Like [`Worker::spawn`], and whenever nothing is queued it also starts the oldest
+    /// stream the database has waiting, as [`Store::waiting_streams`] lists them.
+    pub fn spawn_auto(paths: Paths, pipeline: Pipeline) -> Result<(Self, Receiver<Event>)> {
+        Self::start(paths, pipeline, true)
+    }
+
+    fn start(paths: Paths, pipeline: Pipeline, auto: bool) -> Result<(Self, Receiver<Event>)> {
         let (events, receiver) = mpsc::channel();
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             wake: Condvar::new(),
             events,
+            paths: paths.clone(),
+            stages: pipeline.stage_names(),
+            auto,
         });
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = thread::spawn({
@@ -83,7 +103,8 @@ impl Worker {
         true
     }
 
-    /// Stops the stream if it is running, or takes it off the queue. Returns false if it was neither.
+    /// Stops the stream if it is running, or takes it off the queue and marks it stopped so
+    /// it is not started on its own. Returns false if it was neither running nor waiting.
     pub fn cancel(&self, stream_id: i64) -> bool {
         let mut state = self.state();
         if let Some((id, cancel)) = &state.current
@@ -92,10 +113,20 @@ impl Worker {
             cancel.cancel();
             return true;
         }
-        let Some(index) = state.queue.iter().position(|&id| id == stream_id) else {
-            return false;
+        let queued = match state.queue.iter().position(|&id| id == stream_id) {
+            Some(index) => state.queue.remove(index).is_some(),
+            None => false,
         };
-        state.queue.remove(index);
+        if !queued && !self.shared.auto {
+            return false;
+        }
+        let stopped = Store::open(&self.shared.paths.db_path())
+            .and_then(|store| store.stop_queued(stream_id, &self.shared.stages))
+            .unwrap_or(false);
+        drop(state);
+        if !queued && !stopped {
+            return false;
+        }
         let _ = self.shared.events.send(Event::StreamCancelled {
             stream_id,
             stage: None,
@@ -142,7 +173,14 @@ fn work(shared: &Shared, pipeline: &Pipeline, store: &Store, paths: &Paths, tool
                 if state.shutdown {
                     return;
                 }
-                if let Some(id) = state.queue.pop_front() {
+                let next = state.queue.pop_front().or_else(|| {
+                    shared
+                        .auto
+                        .then(|| store.waiting_streams().unwrap_or_default())?
+                        .into_iter()
+                        .find(|id| !state.unrunnable.contains(id))
+                });
+                if let Some(id) = next {
                     let cancel = Cancel::default();
                     state.current = Some((id, cancel.clone()));
                     break (id, cancel);
@@ -162,18 +200,23 @@ fn work(shared: &Shared, pipeline: &Pipeline, store: &Store, paths: &Paths, tool
             };
             pipeline.run_stream(env, stream_id, &cancel, &mut send)
         });
-        if let Err(err) = run {
-            send(Event::StreamFailed {
-                stream_id,
-                stage: None,
-                error: Failure::from(&err),
-            });
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.current = None;
+        match run {
+            Err(err) => {
+                state.unrunnable.insert(stream_id);
+                send(Event::StreamFailed {
+                    stream_id,
+                    stage: None,
+                    error: Failure::from(&err),
+                });
+            }
+            // Quitting is not the user stopping the stream: it carries on next time.
+            Ok(Outcome::Cancelled { stage }) if state.shutdown => {
+                let _ = store.set_job_status(stream_id, stage, JobStatus::Pending, None);
+            }
+            Ok(_) => {}
         }
-        shared
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .current = None;
     }
 }
 
@@ -272,7 +315,8 @@ mod tests {
         assert_eq!(status(one), StreamStatus::Done);
         assert_eq!(status(two), StreamStatus::Queued);
         assert_eq!(status(three), StreamStatus::Done);
-        assert!(store.jobs(two).unwrap().is_empty());
+        assert_eq!(store.jobs(two).unwrap()[0].status, JobStatus::Cancelled);
+        assert!(store.waiting_streams().unwrap().is_empty());
     }
 
     #[test]
@@ -337,7 +381,7 @@ mod tests {
             }
             ctx.check_cancelled()
         })]);
-        let (worker, events) = Worker::spawn(paths, pipeline).unwrap();
+        let (worker, events) = Worker::spawn(paths.clone(), pipeline).unwrap();
         worker.enqueue(ids[0]);
         worker.enqueue(ids[1]);
         assert!(matches!(next(&events), Event::StageStarted { .. }));
@@ -351,6 +395,84 @@ mod tests {
             }]
         );
         assert_eq!(*log.lock().unwrap(), ["wait"]);
+        let store = Store::open(&paths.db_path()).unwrap();
+        assert_eq!(store.jobs(ids[0]).unwrap()[0].status, JobStatus::Pending);
+        assert_eq!(store.waiting_streams().unwrap(), ids);
+    }
+
+    fn started(events: &Receiver<Event>) -> Vec<i64> {
+        let mut started = Vec::new();
+        while let Ok(event) = events.recv_timeout(Duration::from_millis(300)) {
+            if let Event::StageStarted { stream_id, .. } = event {
+                started.push(stream_id);
+            }
+        }
+        started
+    }
+
+    #[test]
+    fn auto_worker_runs_waiting_streams_oldest_first_and_skips_stopped_ones() {
+        let (_home, paths, ids) = setup(4);
+        let store = Store::open(&paths.db_path()).unwrap();
+        store
+            .set_stream_status(ids[1], StreamStatus::Done, None)
+            .unwrap();
+        store.stop_queued(ids[2], &["a"]).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = Pipeline::new(vec![fake("a", &log, |_| Ok(()))]);
+
+        let (worker, events) = Worker::spawn_auto(paths.clone(), pipeline).unwrap();
+        assert_eq!(started(&events), [ids[0], ids[3]]);
+        let status = |id| store.stream(id).unwrap().unwrap().status;
+        assert_eq!(status(ids[0]), StreamStatus::Done);
+        assert_eq!(status(ids[2]), StreamStatus::Queued);
+        assert_eq!(status(ids[3]), StreamStatus::Done);
+
+        assert!(worker.enqueue(ids[2]));
+        assert_eq!(started(&events), [ids[2]]);
+        worker.shutdown();
+    }
+
+    #[test]
+    fn auto_worker_moves_on_after_a_failure_and_leaves_cancelled_streams() {
+        let (_home, paths, ids) = setup(3);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate_rx);
+        let first = ids[0];
+        let pipeline = Pipeline::new(vec![fake("a", &log, move |ctx| {
+            if ctx.stream().id == first {
+                return Err(crate::Error::StreamNotFound(0));
+            }
+            while !ctx.cancelled() {
+                if gate.lock().unwrap().try_recv().is_ok() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            ctx.check_cancelled()
+        })]);
+
+        let (worker, events) = Worker::spawn_auto(paths.clone(), pipeline).unwrap();
+        let mut seen = Vec::new();
+        while !matches!(seen.last(), Some(Event::StageStarted { stream_id, .. }) if *stream_id == ids[1])
+        {
+            seen.push(next(&events));
+        }
+        assert!(matches!(seen[1], Event::StreamFailed { stream_id, .. } if stream_id == ids[0]));
+        assert!(worker.cancel(ids[2]), "waiting in the database");
+        assert!(worker.cancel(ids[1]));
+        assert!(started(&events).is_empty());
+        drop(gate_tx);
+        worker.shutdown();
+
+        let store = Store::open(&paths.db_path()).unwrap();
+        let status = |id| store.stream(id).unwrap().unwrap().status;
+        assert_eq!(status(ids[0]), StreamStatus::Failed);
+        assert_eq!(status(ids[1]), StreamStatus::Queued);
+        assert_eq!(store.jobs(ids[1]).unwrap()[0].status, JobStatus::Cancelled);
+        assert_eq!(store.jobs(ids[2]).unwrap()[0].status, JobStatus::Cancelled);
+        assert!(store.waiting_streams().unwrap().is_empty());
     }
 
     #[test]
@@ -403,6 +525,30 @@ mod tests {
                 crate::settings::Profile::Gaming
             ]
         );
+    }
+
+    #[test]
+    fn auto_worker_does_not_retry_streams_it_cannot_run() {
+        let (_home, paths, _) = setup(0);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let pipeline = Pipeline::new(vec![fake("a", &log, |_| Ok(()))]);
+        let (worker, events) = Worker::spawn_auto(paths.clone(), pipeline).unwrap();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(paths.config_path(), "language = 3").unwrap();
+        let store = Store::open(&paths.db_path()).unwrap();
+        let source = Source::Twitch {
+            vod_id: "1234567890".into(),
+        };
+        let id = store.add_stream(&source).unwrap().stream.id;
+
+        assert!(worker.enqueue(id));
+        assert!(matches!(
+            next(&events),
+            Event::StreamFailed { stage: None, .. }
+        ));
+        assert!(events.recv_timeout(Duration::from_millis(300)).is_err());
+        worker.shutdown();
+        assert!(log.lock().unwrap().is_empty());
     }
 
     #[test]

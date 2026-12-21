@@ -697,6 +697,39 @@ impl Store {
         Ok(sync)
     }
 
+    pub fn waiting_streams(&self) -> Result<Vec<i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM streams
+              WHERE status = 'queued'
+                AND NOT EXISTS (SELECT 1 FROM jobs
+                                 WHERE jobs.stream_id = streams.id AND jobs.status = 'cancelled')
+              ORDER BY created_at, id",
+        )?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// Marks a queued stream's first unfinished stage cancelled, as stopping it part way does,
+    /// so it waits for the user. Returns false if the stream is not queued.
+    pub fn stop_queued(&self, stream_id: i64, stages: &[&str]) -> Result<bool> {
+        match self.stream(stream_id)? {
+            Some(stream) if stream.status == StreamStatus::Queued => {}
+            _ => return Ok(false),
+        }
+        self.ensure_jobs(stream_id, stages)?;
+        let jobs = self.jobs(stream_id)?;
+        let next = stages.iter().find(|stage| {
+            jobs.iter()
+                .any(|job| job.stage == **stage && job.status != JobStatus::Done)
+        });
+        if let Some(stage) = next {
+            self.set_job_status(stream_id, stage, JobStatus::Cancelled, None)?;
+        }
+        Ok(true)
+    }
+
     /// For startup: work left `running` by a crash goes back to the queue. Returns how many jobs were reset.
     pub fn reset_running(&self) -> Result<usize> {
         let jobs = self.conn.execute(
@@ -961,6 +994,31 @@ mod tests {
             StreamStatus::Queued
         );
         assert_eq!(store.reset_running().unwrap(), 0);
+    }
+
+    #[test]
+    fn waiting_streams_skip_stopped_and_finished_ones() {
+        let store = Store::open_in_memory().unwrap();
+        let ids: Vec<i64> = ["1", "2", "3", "4"]
+            .iter()
+            .map(|n| store.add_stream(&twitch(n)).unwrap().stream.id)
+            .collect();
+        let stages = ["metadata", "download"];
+        store
+            .set_stream_status(ids[1], StreamStatus::Done, None)
+            .unwrap();
+        assert_eq!(store.waiting_streams().unwrap(), [ids[0], ids[2], ids[3]]);
+
+        store.ensure_jobs(ids[2], &stages).unwrap();
+        store
+            .set_job_status(ids[2], "metadata", JobStatus::Done, None)
+            .unwrap();
+        assert!(store.stop_queued(ids[2], &stages).unwrap());
+        assert_eq!(job(&store, ids[2], "metadata").status, JobStatus::Done);
+        assert_eq!(job(&store, ids[2], "download").status, JobStatus::Cancelled);
+        assert!(!store.stop_queued(ids[1], &stages).unwrap());
+        assert!(!store.stop_queued(99, &stages).unwrap());
+        assert_eq!(store.waiting_streams().unwrap(), [ids[0], ids[3]]);
     }
 
     #[test]

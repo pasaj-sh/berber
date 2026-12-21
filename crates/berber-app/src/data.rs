@@ -36,7 +36,7 @@ impl Data {
             .with_context(|| format!("reading {}", paths.config_path().display()))?;
         let (ffmpeg, ffprobe) = crate::player::locate(&paths);
         let (worker, events, worker_error) =
-            match Worker::spawn(paths.clone(), Pipeline::standard()) {
+            match Worker::spawn_auto(paths.clone(), Pipeline::standard()) {
                 Ok((worker, events)) => {
                     let (tx, rx) = async_channel::unbounded();
                     std::thread::Builder::new()
