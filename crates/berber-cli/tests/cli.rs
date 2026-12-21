@@ -617,10 +617,21 @@ fn shorts_list_and_detail() {
     std::fs::create_dir_all(video.parent().unwrap()).unwrap();
     std::fs::write(&video, b"mp4").unwrap();
     let exported = stdout(home, &["export", "1", "1", "--to", out_arg]);
-    let file = out.join("1234567890 - Rust mı Go mu.mp4");
+    let folder = std::fs::read_dir(&out)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let name = folder.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        name.starts_with("1234567890 20"),
+        "named for the stream and its day: {name}"
+    );
+    let file = folder.join("Rust mı Go mu.mp4");
     assert!(exported.contains(&file.display().to_string()), "{exported}");
     assert_eq!(std::fs::read(&file).unwrap(), b"mp4");
-    let text = std::fs::read_to_string(out.join("1234567890 - Rust mı Go mu.txt")).unwrap();
+    let text = std::fs::read_to_string(folder.join("Rust mı Go mu.txt")).unwrap();
     assert!(text.starts_with("Rust mı Go mu?\n\nBir izleyici"), "{text}");
     assert!(text.contains("siktir et"), "censoring is off: {text}");
 

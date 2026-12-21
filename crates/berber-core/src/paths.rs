@@ -25,6 +25,7 @@ const EDIT_FILE: &str = "edit.json";
 const SHORT_VIDEO_FILE: &str = "short.mp4";
 const RENDERED_FILE: &str = "rendered.json";
 const LEVELS_FILE: &str = "levels.json";
+const THUMBNAIL_FILE: &str = "thumbnail.jpg";
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -174,6 +175,11 @@ impl Paths {
 
     pub fn levels_path(&self, stream_id: i64, position: i64) -> PathBuf {
         self.short_dir(stream_id, position).join(LEVELS_FILE)
+    }
+
+    /// A small picture from the short's video, for lists.
+    pub fn thumbnail_path(&self, stream_id: i64, position: i64) -> PathBuf {
+        self.short_dir(stream_id, position).join(THUMBNAIL_FILE)
     }
 
     pub fn fonts_dir(&self) -> Result<PathBuf> {

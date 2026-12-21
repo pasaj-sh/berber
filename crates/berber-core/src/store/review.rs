@@ -2,6 +2,7 @@
 //! row to `decisions`, the history berber learns from.
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
 
 use super::{Short, ShortStatus, Store};
 use crate::settings::Profile;
@@ -45,6 +46,13 @@ text_enum! {
         Instagram => "instagram",
         Other => "other",
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Share {
+    pub platform: SharePlatform,
+    pub url: Option<String>,
+    pub at: Option<String>,
 }
 
 text_enum! {
@@ -199,6 +207,18 @@ impl Store {
         Ok(shorts)
     }
 
+    /// Every approved short of every stream: newest stream first, then the latest approved.
+    pub fn approved_shorts(&self) -> Result<Vec<Short>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM shorts WHERE status = 'approved'
+             ORDER BY stream_id DESC, decided_at DESC, position",
+        )?;
+        let shorts = stmt
+            .query_map([], |row| Short::try_from(row))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(shorts)
+    }
+
     pub fn short_counts(&self, stream_id: i64) -> Result<ShortCounts> {
         let counts = self.conn.query_row(
             "SELECT
@@ -345,6 +365,7 @@ impl Store {
         )
     }
 
+    /// Marks the short as posted on `platform`, next to wherever else it is posted.
     pub fn mark_shared(
         &self,
         id: i64,
@@ -353,40 +374,60 @@ impl Store {
     ) -> Result<Short> {
         let short = self.short(id)?;
         let url = url.map(str::trim).filter(|url| !url.is_empty());
-        if short.shared && short.shared_on == Some(platform) && short.shared_url.as_deref() == url {
+        let old = short.shares.iter().find(|share| share.platform == platform);
+        if old.is_some_and(|share| share.url.as_deref() == url) {
             return Ok(short);
         }
-        self.change(
-            &short,
-            Change {
-                action: Action::Share,
-                sql: "UPDATE shorts SET shared = 1, shared_on = ?2, shared_url = ?3,
-                        shared_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                      WHERE id = ?1",
-                params: &[&id, &platform, &url],
-                reason: None,
-                platform: Some(platform),
-                text: url,
-            },
-        )
+        let share = Share {
+            platform,
+            url: url.map(str::to_string),
+            at: old
+                .and_then(|share| share.at.clone())
+                .or_else(|| Some(format!("{:.0}", jiff::Timestamp::now()))),
+        };
+        let mut shares: Vec<Share> = short
+            .shares
+            .iter()
+            .filter(|share| share.platform != platform)
+            .cloned()
+            .collect();
+        shares.push(share);
+        self.set_shares(&short, &shares, Action::Share, Some(platform), url)
     }
 
-    pub fn unmark_shared(&self, id: i64) -> Result<Short> {
+    /// Takes the mark off for `platform`, or for every platform when `None`.
+    pub fn unmark_shared(&self, id: i64, platform: Option<SharePlatform>) -> Result<Short> {
         let short = self.short(id)?;
-        if !short.shared {
+        let shares: Vec<Share> = short
+            .shares
+            .iter()
+            .filter(|share| platform.is_some_and(|p| share.platform != p))
+            .cloned()
+            .collect();
+        if shares.len() == short.shares.len() {
             return Ok(short);
         }
+        self.set_shares(&short, &shares, Action::Unshare, platform, None)
+    }
+
+    fn set_shares(
+        &self,
+        short: &Short,
+        shares: &[Share],
+        action: Action,
+        platform: Option<SharePlatform>,
+        url: Option<&str>,
+    ) -> Result<Short> {
+        let json = serde_json::to_string(shares).expect("plain data serializes");
         self.change(
-            &short,
+            short,
             Change {
-                action: Action::Unshare,
-                sql: "UPDATE shorts SET shared = 0, shared_on = NULL, shared_url = NULL,
-                        shared_at = NULL
-                      WHERE id = ?1",
-                params: &[&id],
+                action,
+                sql: "UPDATE shorts SET shares = ?2, shared = ?3 WHERE id = ?1",
+                params: &[&short.id, &json, &!shares.is_empty()],
                 reason: None,
-                platform: None,
-                text: None,
+                platform,
+                text: url,
             },
         )
     }
@@ -650,8 +691,8 @@ mod tests {
     }
 
     #[test]
-    fn sharing() {
-        let (store, _, ids) = setup();
+    fn sharing_on_each_platform() {
+        let (store, id, ids) = setup();
         let shared = store
             .mark_shared(
                 ids[0],
@@ -660,12 +701,12 @@ mod tests {
             )
             .unwrap();
         assert!(shared.shared);
-        assert_eq!(shared.shared_on, Some(SharePlatform::YouTube));
+        assert!(shared.is_shared_on(SharePlatform::YouTube));
         assert_eq!(
-            shared.shared_url.as_deref(),
+            shared.shares[0].url.as_deref(),
             Some("https://example.com/s/1")
         );
-        assert!(shared.shared_at.is_some());
+        assert!(shared.shares[0].at.is_some());
         let same = store
             .mark_shared(
                 ids[0],
@@ -675,13 +716,104 @@ mod tests {
             .unwrap();
         assert_eq!(same, shared);
 
-        let unshared = store.unmark_shared(ids[0]).unwrap();
-        assert!(!unshared.shared);
-        assert_eq!((unshared.shared_on, unshared.shared_url), (None, None));
-        let history = store.decisions(ids[0]).unwrap();
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0].platform, Some(SharePlatform::YouTube));
-        assert_eq!(history[1].action, Action::Unshare);
+        let both = store
+            .mark_shared(ids[0], SharePlatform::TikTok, None)
+            .unwrap();
+        let platforms = |s: &Short| s.shares.iter().map(|x| x.platform).collect::<Vec<_>>();
+        assert_eq!(
+            platforms(&both),
+            [SharePlatform::YouTube, SharePlatform::TikTok]
+        );
+        assert_eq!(store.short_counts(id).unwrap().shared, 1);
+
+        let youtube_off = store
+            .unmark_shared(ids[0], Some(SharePlatform::YouTube))
+            .unwrap();
+        assert_eq!(platforms(&youtube_off), [SharePlatform::TikTok]);
+        assert!(youtube_off.shared);
+        assert_eq!(
+            store
+                .unmark_shared(ids[0], Some(SharePlatform::Instagram))
+                .unwrap(),
+            youtube_off,
+            "not shared there, no change"
+        );
+
+        store
+            .mark_shared(ids[0], SharePlatform::Instagram, None)
+            .unwrap();
+        let unshared = store.unmark_shared(ids[0], None).unwrap();
+        assert!(!unshared.shared && unshared.shares.is_empty());
+        assert_eq!(store.short_counts(id).unwrap().shared, 0);
+
+        let history: Vec<(Action, Option<SharePlatform>)> = store
+            .decisions(ids[0])
+            .unwrap()
+            .iter()
+            .map(|d| (d.action, d.platform))
+            .collect();
+        assert_eq!(
+            history,
+            [
+                (Action::Share, Some(SharePlatform::YouTube)),
+                (Action::Share, Some(SharePlatform::TikTok)),
+                (Action::Unshare, Some(SharePlatform::YouTube)),
+                (Action::Share, Some(SharePlatform::Instagram)),
+                (Action::Unshare, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn approved_across_streams_newest_first() {
+        let (store, first, ids) = setup();
+        let second = store
+            .add_stream(&Source::Twitch { vod_id: "2".into() })
+            .unwrap()
+            .stream
+            .id;
+        store
+            .sync_shorts(second, &[new_short(50.0, 40.0, 8.0, "other")])
+            .unwrap();
+        let other = store.shorts(second).unwrap()[0].id;
+        store.approve(ids[2]).unwrap();
+        store.approve(other).unwrap();
+        store.approve(ids[0]).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE shorts SET decided_at = '2026-12-01T10:00:00Z' WHERE id = ?1",
+                [ids[2]],
+            )
+            .unwrap();
+        let approved: Vec<(i64, i64)> = store
+            .approved_shorts()
+            .unwrap()
+            .iter()
+            .map(|s| (s.stream_id, s.id))
+            .collect();
+        assert_eq!(
+            approved,
+            [(second, other), (first, ids[0]), (first, ids[2])]
+        );
+    }
+
+    #[test]
+    fn remembers_where_it_was_exported() {
+        let (store, _, ids) = setup();
+        assert_eq!(store.short(ids[0]).unwrap().exported_to, None);
+        let short = store
+            .set_exported(ids[0], std::path::Path::new("/out/a - b.mp4"))
+            .unwrap();
+        assert_eq!(
+            short.exported_to.as_deref(),
+            Some(std::path::Path::new("/out/a - b.mp4"))
+        );
+        assert!(short.exported_at.is_some());
+        assert!(
+            store.decisions(ids[0]).unwrap().is_empty(),
+            "not a decision"
+        );
     }
 
     #[test]

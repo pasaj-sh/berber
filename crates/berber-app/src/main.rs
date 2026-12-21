@@ -38,6 +38,7 @@ fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
 #[derive(Clone, Copy)]
 enum Start {
     Streams,
+    Approved,
     Review(i64),
     /// The stream, the short, and whether to show its framing rather than its captions.
     Editor(i64, i64, bool),
@@ -48,7 +49,7 @@ enum Start {
 }
 
 impl Start {
-    /// `streams`, `review:3`, `editor:3:12`, `framing:3:12`, `processing:3`,
+    /// `streams`, `approved`, `review:3`, `editor:3:12`, `framing:3:12`, `processing:3`,
     /// `processing:3:start` or `setup:2`, as given in `BERBER_START_SCREEN`.
     fn parse(text: &str) -> Option<Self> {
         let mut parts = text.split(':');
@@ -67,6 +68,7 @@ impl Start {
         };
         Some(match screen {
             "streams" => Self::Streams,
+            "approved" => Self::Approved,
             "review" => Self::Review(id()?),
             "editor" | "framing" => Self::Editor(
                 id()?,
@@ -95,7 +97,7 @@ fn main() -> Result<()> {
     let start = match std::env::var("BERBER_START_SCREEN") {
         Ok(text) => Start::parse(&text).ok_or_else(|| {
             anyhow::anyhow!(
-                "BERBER_START_SCREEN takes streams, review:<stream>, editor:<stream>:<short>, \
+                "BERBER_START_SCREEN takes streams, approved, review:<stream>, editor:<stream>:<short>, \
                  processing:<stream>[:start] or setup:<step>, not {text:?}"
             )
         })?,
@@ -114,6 +116,7 @@ fn main() -> Result<()> {
         components::text_field::bind_keys(cx);
         screens::review::bind_keys(cx);
         screens::editor::bind_keys(cx);
+        screens::approved::bind_keys(cx);
         components::title_bar::bind_keys(cx);
         cx.bind_keys([KeyBinding::new(
             components::text_field::secondary!("q"),
@@ -145,6 +148,7 @@ fn main() -> Result<()> {
                     let mut berber = app::Berber::new(data, events, window, cx);
                     match start {
                         Start::Streams => {}
+                        Start::Approved => berber.approved(window, cx),
                         Start::Review(id) => berber.review(id, window, cx),
                         Start::Editor(id, position, framing) => {
                             berber.edit(id, position, window, cx);
@@ -162,7 +166,10 @@ fn main() -> Result<()> {
                     }
                     berber
                 });
-                if !matches!(start, Start::Review(_) | Start::Editor(..)) {
+                if !matches!(
+                    start,
+                    Start::Review(_) | Start::Editor(..) | Start::Approved
+                ) {
                     let focus = view.read(cx).focus_handle();
                     window.focus(&focus, cx);
                 }
@@ -182,6 +189,7 @@ mod tests {
     #[test]
     fn start_screens_parse() {
         assert!(matches!(Start::parse("streams"), Some(Start::Streams)));
+        assert!(matches!(Start::parse("approved"), Some(Start::Approved)));
         assert!(matches!(Start::parse("review:#3"), Some(Start::Review(3))));
         assert!(matches!(
             Start::parse("processing:5"),

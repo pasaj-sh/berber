@@ -1,16 +1,21 @@
 //! Copying finished shorts out of berber's data, named for people.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use super::{Edit, Rendered, key};
+use super::RenderState;
 use crate::censor;
 use crate::paths::Paths;
+use crate::source::Source;
 use crate::store::{Short, ShortStatus, Stream};
 use crate::{Error, Result};
 
 /// Longest file name stem, in characters, leaving room for " (2).mp4".
-const MAX_STEM: usize = 150;
+const MAX_STEM: usize = 80;
+/// Punctuation kept in names; other symbols and emoji are left out, as phones and file
+/// managers choke on them.
+const KEPT: &[char] = &['-', '_', '.', ',', '\'', '(', ')', '&', '+', '!'];
 const RESERVED: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -23,26 +28,41 @@ pub struct Exported {
     pub text: PathBuf,
     /// The edit changed after the video was made, so it is not what the edit shows.
     pub stale: bool,
+    /// The same video and text were already there under this name, so nothing was copied.
+    pub reused: bool,
 }
 
-/// A name every system accepts as a file name.
+/// A short, clean name every system accepts: letters in any language, digits and a little
+/// punctuation; chat commands like `!socials` are dropped.
 pub fn file_name(text: &str) -> String {
     let cleaned: String = text
         .chars()
-        .map(|c| match c {
+        .filter_map(|c| match c {
             // A censored word keeps its shape.
-            '*' => '_',
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' => ' ',
-            c if c.is_control() => ' ',
-            c => c,
+            '*' => Some('_'),
+            '\u{2018}' | '\u{2019}' => Some('\''),
+            c if c.is_alphanumeric() || KEPT.contains(&c) => Some(c),
+            c if c.is_whitespace() || c.is_control() || c.is_ascii_punctuation() => Some(' '),
+            _ => None,
         })
         .collect();
-    let mut name = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if name.chars().count() > MAX_STEM {
-        name = name.chars().take(MAX_STEM).collect();
+    let mut name = String::new();
+    for word in cleaned
+        .split_whitespace()
+        .filter(|word| !(word.len() > 1 && word.starts_with('!')))
+    {
+        let longer = name.chars().count() + 1 + word.chars().count();
+        if !name.is_empty() && longer > MAX_STEM {
+            break;
+        }
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        name.push_str(word);
     }
+    let name: String = name.chars().take(MAX_STEM).collect();
     let name = name
-        .trim_matches(|c: char| c == '.' || c == ' ')
+        .trim_matches(|c: char| matches!(c, '.' | ' ' | ',' | '-' | '_'))
         .to_string();
     let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
     if name.is_empty() {
@@ -54,8 +74,31 @@ pub fn file_name(text: &str) -> String {
     }
 }
 
-/// `dir/stem.mp4`, or `dir/stem (2).mp4` and so on when taken.
-fn free_name(dir: &Path, stem: &str) -> (PathBuf, PathBuf) {
+/// The folder a stream's shorts go in: its channel, or its title, and the day it was added.
+pub fn stream_folder(stream: &Stream, censored: bool) -> String {
+    let name = stream
+        .channel
+        .clone()
+        .unwrap_or_else(|| stream_title(stream));
+    let name = file_name(&censor::shown(&name, censored));
+    let day = stream.created_at.get(..10).filter(|day| {
+        day.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+    });
+    match day {
+        Some(day) => format!("{name} {day}"),
+        None => name,
+    }
+}
+
+/// `dir/stem.mp4`, or `dir/stem (2).mp4` and so on when taken by other files; a name that
+/// already holds this video and text is used again, so exporting twice makes no copies.
+fn place(dir: &Path, stem: &str, source: &Path, caption: &str) -> Result<(PathBuf, PathBuf, bool)> {
     let mut n = 1;
     loop {
         let stem = if n == 1 {
@@ -66,9 +109,46 @@ fn free_name(dir: &Path, stem: &str) -> (PathBuf, PathBuf) {
         let video = dir.join(format!("{stem}.mp4"));
         let text = dir.join(format!("{stem}.txt"));
         if !video.exists() && !text.exists() {
-            return (video, text);
+            return Ok((video, text, false));
+        }
+        if fs::read_to_string(&text).is_ok_and(|t| t == caption) && same_bytes(source, &video)? {
+            return Ok((video, text, true));
         }
         n += 1;
+    }
+}
+
+fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
+    let len = |path: &Path| fs::metadata(path).map(|m| m.len()).ok();
+    if len(a).is_none() || len(a) != len(b) {
+        return Ok(false);
+    }
+    let open = |path: &Path| fs::File::open(path).map_err(Error::io(path));
+    let (mut x, mut y) = (open(a)?, open(b)?);
+    let (mut bx, mut by) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    loop {
+        let n = x.read(&mut bx).map_err(Error::io(a))?;
+        if n == 0 {
+            return Ok(true);
+        }
+        y.read_exact(&mut by[..n]).map_err(Error::io(b))?;
+        if bx[..n] != by[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// The stream's title, or for one without: its VOD id or video file name.
+pub fn stream_title(stream: &Stream) -> String {
+    if let Some(title) = &stream.title {
+        return title.clone();
+    }
+    match &stream.source {
+        Source::File(path) => path
+            .file_stem()
+            .map_or_else(|| path.to_string_lossy(), |stem| stem.to_string_lossy())
+            .into_owned(),
+        source => source.reference().into_owned(),
     }
 }
 
@@ -103,17 +183,16 @@ pub fn chosen(shorts: Vec<Short>, positions: &[i64], stream_id: i64) -> Result<V
         .collect()
 }
 
-/// Copies each short's video to `dir` as `<stream title> - <short title>.mp4`, with the text
-/// to post next to it.
+/// Copies each short's video to `dir/<stream folder>/<short title>.mp4`, with the text to post
+/// next to it.
 pub fn export(
     paths: &Paths,
     stream: &Stream,
-    stream_title: &str,
     shorts: &[Short],
     dir: &Path,
     censored: bool,
 ) -> Result<Vec<Exported>> {
-    crate::paths::create(dir.to_path_buf())?;
+    let dir = crate::paths::create(dir.join(stream_folder(stream, censored)))?;
     let mut exported = Vec::new();
     for short in shorts {
         let source = paths.short_video_path(stream.id, short.position);
@@ -127,40 +206,27 @@ pub fn export(
             .title
             .clone()
             .unwrap_or_else(|| format!("short {}", short.position));
-        let stem = file_name(&format!(
-            "{} - {}",
-            censor::shown(stream_title, censored),
-            censor::shown(&title, censored)
-        ));
-        let (video, text) = free_name(dir, &stem);
-        fs::copy(&source, &video).map_err(Error::io(&video))?;
-        fs::write(&text, caption(short, censored)).map_err(Error::io(&text))?;
+        let stem = file_name(&censor::shown(&title, censored));
+        let caption = caption(short, censored);
+        let (video, text, reused) = place(&dir, &stem, &source, &caption)?;
+        if !reused {
+            fs::copy(&source, &video).map_err(Error::io(&video))?;
+            fs::write(&text, &caption).map_err(Error::io(&text))?;
+        }
         exported.push(Exported {
             position: short.position,
             video,
             text,
-            stale: is_stale(paths, stream.id, short.position),
+            stale: super::state(paths, stream.id, short.position) == RenderState::Stale,
+            reused,
         });
     }
     Ok(exported)
 }
 
-fn is_stale(paths: &Paths, stream_id: i64, position: i64) -> bool {
-    let edit_path = paths.edit_path(stream_id, position);
-    let Ok(json) = fs::read(&edit_path) else {
-        return false;
-    };
-    let Ok(edit) = Edit::read(&edit_path) else {
-        return true;
-    };
-    let rendered = Rendered::read(&paths.rendered_path(stream_id, position));
-    rendered.is_none_or(|r| r.key != key(&json, &edit))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Source;
     use crate::render::edit::tests::short;
     use crate::store::StreamStatus;
 
@@ -174,6 +240,59 @@ mod tests {
         assert_eq!(file_name("com1.txt"), "_com1.txt");
         assert_eq!(file_name("???"), "short");
         assert_eq!(file_name(&"ş".repeat(400)).chars().count(), MAX_STEM);
+        assert_eq!(
+            file_name("✨ Gece kodlama! <3 ilk kez 🔥 !discord !socials"),
+            "Gece kodlama! 3 ilk kez"
+        );
+        assert_eq!(file_name("Çağrı’nın İşi — #1 ★"), "Çağrı'nın İşi 1");
+        let long = file_name(&"kelime ".repeat(30));
+        assert!(long.chars().count() <= MAX_STEM && long.ends_with("kelime"));
+    }
+
+    #[test]
+    fn stream_folders() {
+        let mut stream = Stream {
+            id: 1,
+            source: Source::Twitch {
+                vod_id: "1234567890".into(),
+            },
+            title: Some("✨ Pazar yayını !youtube".into()),
+            channel: Some("some_streamer".into()),
+            duration_s: None,
+            status: StreamStatus::Done,
+            error: None,
+            error_kind: None,
+            created_at: "2026-12-06T18:30:00Z".into(),
+            profile: None,
+        };
+        assert_eq!(stream_folder(&stream, true), "some_streamer 2026-12-06");
+        stream.channel = None;
+        assert_eq!(stream_folder(&stream, true), "Pazar yayını 2026-12-06");
+        stream.created_at = "garbage".into();
+        assert_eq!(stream_folder(&stream, true), "Pazar yayını");
+    }
+
+    #[test]
+    fn stream_titles() {
+        let mut stream = Stream {
+            id: 1,
+            source: Source::Twitch {
+                vod_id: "1234567890".into(),
+            },
+            title: None,
+            channel: None,
+            duration_s: None,
+            status: StreamStatus::Done,
+            error: None,
+            error_kind: None,
+            created_at: String::new(),
+            profile: None,
+        };
+        assert_eq!(stream_title(&stream), "1234567890");
+        stream.source = Source::File("/videos/night stream.mkv".into());
+        assert_eq!(stream_title(&stream), "night stream");
+        stream.title = Some("Gece yayını".into());
+        assert_eq!(stream_title(&stream), "Gece yayını");
     }
 
     #[test]
@@ -200,13 +319,13 @@ mod tests {
         let stream = Stream {
             id: 1,
             source: Source::Twitch { vod_id: "1".into() },
-            title: Some("Gece yayını".into()),
-            channel: None,
+            title: Some("🔥 Gece yayını !discord".into()),
+            channel: Some("somestreamer".into()),
             duration_s: None,
             status: StreamStatus::Done,
             error: None,
             error_kind: None,
-            created_at: String::new(),
+            created_at: "2026-12-20T21:00:00Z".into(),
             profile: None,
         };
         let mut one = short(vec![(1.0, 2.0)]);
@@ -216,29 +335,39 @@ mod tests {
         fs::create_dir_all(video.parent().unwrap()).unwrap();
         fs::write(&video, b"mp4").unwrap();
         let out = home.path().join("out");
-        let done = export(
-            &paths,
-            &stream,
-            "Gece yayını",
-            &[one.clone(), one.clone()],
-            &out,
-            true,
-        )
-        .unwrap();
-        assert_eq!(done[0].video, out.join("Gece yayını - S_ktir olmadı.mp4"));
-        assert_eq!(
-            done[1].video,
-            out.join("Gece yayını - S_ktir olmadı (2).mp4")
-        );
+        let folder = out.join("somestreamer 2026-12-20");
+        let mut retold = one.clone();
+        retold.description = Some("Başka bir açıklama".into());
+        let done = export(&paths, &stream, &[one.clone(), retold], &out, true).unwrap();
+        assert_eq!(done[0].video, folder.join("S_ktir olmadı.mp4"));
+        assert_eq!(done[0].text, folder.join("S_ktir olmadı.txt"));
+        assert_eq!(done[1].video, folder.join("S_ktir olmadı (2).mp4"));
         assert_eq!(
             fs::read_to_string(&done[0].text).unwrap(),
             "S*ktir: olmadı\n\nBir açıklama\n"
         );
-        assert_eq!(fs::read(&done[0].video).unwrap(), b"mp4");
         assert!(!done[0].stale, "no edit, nothing to compare");
+        assert!(!done[0].reused && !done[1].reused);
+
+        let again = export(&paths, &stream, &[one.clone()], &out, true).unwrap();
+        assert_eq!(
+            again[0].video, done[0].video,
+            "the same copy is there already"
+        );
+        assert!(again[0].reused);
+
+        fs::write(&done[0].video, b"something else").unwrap();
+        fs::write(&done[1].video, b"something else").unwrap();
+        let other = export(&paths, &stream, &[one.clone()], &out, true).unwrap();
+        assert_eq!(
+            other[0].video,
+            folder.join("S_ktir olmadı (3).mp4"),
+            "a different file under the name is never overwritten"
+        );
+        assert_eq!(fs::read(&done[0].video).unwrap(), b"something else");
 
         let mut missing = one;
         missing.position = 7;
-        assert!(export(&paths, &stream, "x", &[missing], &out, false).is_err());
+        assert!(export(&paths, &stream, &[missing], &out, false).is_err());
     }
 }

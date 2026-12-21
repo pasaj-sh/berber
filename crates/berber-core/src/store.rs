@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
@@ -12,7 +12,7 @@ use crate::{Error, ErrorKind, Failure, Result};
 mod review;
 
 pub use review::{
-    Action, Decision, RejectReason, SharePlatform, ShortCounts, ShortOrder, ShortQuery,
+    Action, Decision, RejectReason, Share, SharePlatform, ShortCounts, ShortOrder, ShortQuery,
 };
 
 const MIGRATIONS: &[&str] = &[
@@ -120,6 +120,19 @@ SELECT shorts.id, shorts.stream_id,
  WHERE shorts.status != 'pending'
  ORDER BY shorts.id;
 "#,
+    r#"
+ALTER TABLE shorts ADD COLUMN shares TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE shorts ADD COLUMN exported_to TEXT;
+ALTER TABLE shorts ADD COLUMN exported_at TEXT;
+
+UPDATE shorts SET shares = json_array(json_object(
+    'platform', coalesce(shared_on, 'other'), 'url', shared_url, 'at', shared_at))
+ WHERE shared;
+
+ALTER TABLE shorts DROP COLUMN shared_on;
+ALTER TABLE shorts DROP COLUMN shared_url;
+ALTER TABLE shorts DROP COLUMN shared_at;
+"#,
 ];
 
 text_enum! {
@@ -195,9 +208,10 @@ pub struct Short {
     /// When it was last approved, rejected or put back to pending.
     pub decided_at: Option<String>,
     pub shared: bool,
-    pub shared_on: Option<SharePlatform>,
-    pub shared_url: Option<String>,
-    pub shared_at: Option<String>,
+    pub shares: Vec<Share>,
+    /// Where it was last copied out to, and when.
+    pub exported_to: Option<PathBuf>,
+    pub exported_at: Option<String>,
     /// What Claude wrote, kept once the user changes the title; unset while unchanged.
     pub original_title: Option<String>,
     pub original_description: Option<String>,
@@ -224,6 +238,10 @@ impl Short {
     /// The user changed its title or description.
     pub fn is_edited(&self) -> bool {
         self.original_title.is_some() || self.original_description.is_some()
+    }
+
+    pub fn is_shared_on(&self, platform: SharePlatform) -> bool {
+        self.shares.iter().any(|share| share.platform == platform)
     }
 }
 
@@ -311,9 +329,11 @@ impl TryFrom<&Row<'_>> for Short {
             reject_note: row.get("reject_note")?,
             decided_at: row.get("decided_at")?,
             shared: row.get("shared")?,
-            shared_on: row.get("shared_on")?,
-            shared_url: row.get("shared_url")?,
-            shared_at: row.get("shared_at")?,
+            shares: json_column(row, "shares")?,
+            exported_to: row
+                .get::<_, Option<String>>("exported_to")?
+                .map(PathBuf::from),
+            exported_at: row.get("exported_at")?,
             original_title: row.get("original_title")?,
             original_description: row.get("original_description")?,
             created_at: row.get("created_at")?,
@@ -572,6 +592,16 @@ impl Store {
             params![id, layout, why],
         )?;
         Ok(())
+    }
+
+    pub fn set_exported(&self, id: i64, path: &Path) -> Result<Short> {
+        self.conn.execute(
+            "UPDATE shorts SET exported_to = ?2,
+                exported_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE id = ?1",
+            params![id, path.to_string_lossy()],
+        )?;
+        self.short(id)
     }
 
     /// Replaces the stream's pending shorts with `shorts`, given best first. A pending short
@@ -1042,6 +1072,61 @@ mod tests {
         );
         let stream = store.stream(1).unwrap().unwrap();
         assert_eq!((stream.profile, stream.error_kind), (None, None));
+    }
+
+    #[test]
+    fn a_share_from_before_platforms_were_kept_apart_carries_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("berber.db");
+        let mut conn = Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        for sql in &MIGRATIONS[..4] {
+            tx.execute_batch(sql).unwrap();
+        }
+        tx.pragma_update(None, "user_version", 4).unwrap();
+        tx.commit().unwrap();
+        conn.execute(
+            "INSERT INTO streams (source_kind, source_ref) VALUES ('twitch', '1234567890')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO shorts (stream_id, position, start_s, end_s, status, shared, shared_on,
+                shared_url, shared_at)
+             VALUES (1, 1, 10, 70, 'approved', 1, 'tiktok', 'https://example.com/v/1',
+                '2026-12-01T10:00:00Z');
+             INSERT INTO shorts (stream_id, position, start_s, end_s, status, shared)
+             VALUES (1, 2, 80, 120, 'approved', 1);
+             INSERT INTO shorts (stream_id, position, start_s, end_s) VALUES (1, 3, 130, 160);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+        let shorts = store.shorts(1).unwrap();
+        assert_eq!(
+            shorts[0].shares,
+            [Share {
+                platform: SharePlatform::TikTok,
+                url: Some("https://example.com/v/1".into()),
+                at: Some("2026-12-01T10:00:00Z".into()),
+            }]
+        );
+        assert_eq!(
+            shorts[1].shares,
+            [Share {
+                platform: SharePlatform::Other,
+                url: None,
+                at: None,
+            }]
+        );
+        assert!(shorts[2].shares.is_empty() && !shorts[2].shared);
+        assert_eq!(shorts[0].exported_to, None);
+        let shared = store
+            .mark_shared(shorts[0].id, SharePlatform::YouTube, None)
+            .unwrap();
+        assert!(shared.is_shared_on(SharePlatform::TikTok));
+        assert!(shared.is_shared_on(SharePlatform::YouTube));
     }
 
     #[test]

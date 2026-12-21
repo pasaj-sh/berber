@@ -8,6 +8,7 @@ use crate::components::sidebar::Sidebar;
 use crate::components::title_bar::{self, TitleBar};
 use crate::data::{Data, Hub};
 use crate::i18n::{self, K};
+use crate::screens::approved::{ApprovedEvent, ApprovedScreen};
 use crate::screens::editor::{EditorEvent, EditorScreen};
 use crate::screens::processing::{ProcessingEvent, ProcessingScreen};
 use crate::screens::review::{ReviewEvent, ReviewScreen};
@@ -24,6 +25,7 @@ pub struct Berber {
     processing: Entity<ProcessingScreen>,
     review: Entity<ReviewScreen>,
     editor: Entity<EditorScreen>,
+    approved: Entity<ApprovedScreen>,
     setup: Entity<SetupScreen>,
     title_bar: Entity<TitleBar>,
     pending: usize,
@@ -50,6 +52,7 @@ impl Berber {
         let review = cx.new(|cx| ReviewScreen::new(data.clone(), hub.clone(), window, cx));
         let setup = cx.new(|cx| SetupScreen::new(data.clone(), hub.clone(), window, cx));
         let editor = cx.new(|cx| EditorScreen::new(data.clone(), cx));
+        let approved = cx.new(|cx| ApprovedScreen::new(data.clone(), hub.clone(), window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&streams, window, |this, _, event, window, cx| match event {
                 StreamsEvent::OpenReview(id) => this.review(*id, window, cx),
@@ -104,6 +107,18 @@ impl Berber {
                 }
                 EditorEvent::Changed => this.review.update(cx, |review, cx| review.reload(cx)),
             }),
+            cx.subscribe_in(
+                &approved,
+                window,
+                |this, _, event, window, cx| match event {
+                    ApprovedEvent::OpenReview => this.navigate(Screen::Review, window, cx),
+                    ApprovedEvent::Changed => {
+                        this.count_pending(cx);
+                        this.review.update(cx, |review, cx| review.reload(cx));
+                        this.streams.update(cx, |streams, cx| streams.reload(cx));
+                    }
+                },
+            ),
         ];
         let mut berber = Self {
             data,
@@ -112,6 +127,7 @@ impl Berber {
             processing,
             review,
             editor,
+            approved,
             setup,
             title_bar: cx.new(|cx| TitleBar::new(Screen::Streams, cx)),
             pending: 0,
@@ -148,6 +164,10 @@ impl Berber {
             editor.open(stream_id, position, window, cx)
         });
         self.navigate(Screen::Editor, window, cx);
+    }
+
+    pub fn approved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Screen::Approved, window, cx);
     }
 
     pub fn show_framing(&mut self, cx: &mut Context<Self>) {
@@ -206,6 +226,9 @@ impl Berber {
         if self.screen == Screen::Editor && screen != Screen::Editor {
             self.editor.update(cx, |editor, cx| editor.leave(cx));
         }
+        if self.screen == Screen::Approved && screen != Screen::Approved {
+            self.approved.update(cx, |approved, cx| approved.pause(cx));
+        }
         if self.screen == Screen::Processing && screen != Screen::Processing {
             self.processing
                 .update(cx, |processing, _| processing.leave());
@@ -224,6 +247,11 @@ impl Berber {
                 window.focus(&focus, cx);
             }
             Screen::Streams => self.streams.update(cx, |streams, cx| streams.reload(cx)),
+            Screen::Approved => {
+                self.approved.update(cx, |approved, cx| approved.reload(cx));
+                let focus = self.approved.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
             Screen::Editor => {
                 let focus = self.editor.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
@@ -279,6 +307,7 @@ impl Render for Berber {
             Screen::Processing => self.processing.clone().into_any_element(),
             Screen::Review => self.review.clone().into_any_element(),
             Screen::Editor => self.editor.clone().into_any_element(),
+            Screen::Approved => self.approved.clone().into_any_element(),
             Screen::Settings => screens::coming_soon(Screen::Settings)
                 .child(
                     div().child(

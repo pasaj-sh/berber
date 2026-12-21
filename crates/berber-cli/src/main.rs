@@ -152,9 +152,9 @@ enum Command {
         /// The shorts' numbers in the list
         #[arg(value_name = "N", required = true)]
         numbers: Vec<i64>,
-        /// youtube, tiktok, instagram or other
-        #[arg(long, value_parser = parse_platform, default_value = "other")]
-        platform: SharePlatform,
+        /// youtube, tiktok, instagram or other (default: other; with --undo, every platform)
+        #[arg(long, value_parser = parse_platform)]
+        platform: Option<SharePlatform>,
         /// Where it was posted
         #[arg(long)]
         url: Option<String>,
@@ -352,9 +352,13 @@ fn run(cli: Cli) -> Result<()> {
             undo,
         } => decide(&paths, id, &numbers, |store, short| {
             if undo {
-                store.unmark_shared(short)
+                store.unmark_shared(short, platform)
             } else {
-                store.mark_shared(short, platform, url.as_deref())
+                store.mark_shared(
+                    short,
+                    platform.unwrap_or(SharePlatform::Other),
+                    url.as_deref(),
+                )
             }
         }),
         Command::Learned { reset } => learned(&paths, reset),
@@ -775,8 +779,9 @@ fn verdict(short: &Short) -> String {
         Some(reason) => format!("{}: {}", short.status, reason.describe()),
         None => short.status.to_string(),
     };
-    if let Some(platform) = short.shared_on.filter(|_| short.shared) {
-        text.push_str(&format!(", on {platform}"));
+    let platforms: Vec<&str> = short.shares.iter().map(|s| s.platform.as_str()).collect();
+    if !platforms.is_empty() {
+        text.push_str(&format!(", on {}", platforms.join(", ")));
     }
     text
 }
@@ -855,16 +860,11 @@ fn export(paths: &Paths, id: i64, numbers: &[i64], to: Option<std::path::PathBuf
         );
     }
     let dir = to.unwrap_or_else(|| settings.resolved_output_dir());
-    let exported = export::export(
-        paths,
-        &stream,
-        &export_title(&stream),
-        &shorts,
-        &dir,
-        settings.censor,
-    )?;
-    for done in &exported {
-        outln!("{:>3}  {}", done.position, done.video.display());
+    let exported = export::export(paths, &stream, &shorts, &dir, settings.censor)?;
+    for (short, done) in shorts.iter().zip(&exported) {
+        store.set_exported(short.id, &done.video)?;
+        let note = if done.reused { "  (already there)" } else { "" };
+        outln!("{:>3}  {}{note}", done.position, done.video.display());
         if done.stale {
             outln!(
                 "     note: its edit changed since it was rendered; run `berber render {id} {}`",
@@ -873,20 +873,6 @@ fn export(paths: &Paths, id: i64, numbers: &[i64], to: Option<std::path::PathBuf
         }
     }
     Ok(())
-}
-
-/// The stream's title, or for one without: its VOD id or video file name.
-fn export_title(stream: &Stream) -> String {
-    if let Some(title) = &stream.title {
-        return title.clone();
-    }
-    match &stream.source {
-        Source::File(path) => path
-            .file_stem()
-            .map_or_else(|| path.to_string_lossy(), |stem| stem.to_string_lossy())
-            .into_owned(),
-        source => source.reference().into_owned(),
-    }
 }
 
 fn stream_shorts(paths: &Paths, id: i64) -> Result<(Vec<Short>, bool)> {
@@ -968,8 +954,13 @@ fn show_short(paths: &Paths, id: i64, number: i64) -> Result<()> {
     if let Some(note) = &short.reject_note {
         outln!("  note      {note}");
     }
-    if let Some(url) = &short.shared_url {
-        outln!("  posted    {url}");
+    for share in &short.shares {
+        if let Some(url) = &share.url {
+            outln!("  posted    {url}");
+        }
+    }
+    if let Some(path) = &short.exported_to {
+        outln!("  exported  {}", path.display());
     }
     if let Some(original) = &short.original_title {
         outln!(

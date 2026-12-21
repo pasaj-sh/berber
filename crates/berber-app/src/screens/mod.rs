@@ -1,3 +1,4 @@
+pub mod approved;
 pub mod editor;
 pub mod processing;
 pub mod review;

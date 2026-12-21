@@ -295,6 +295,34 @@ keys! {
     PickCaption => "Düzenlemek için bir altyazı seç.", "Pick a caption to edit it.";
     EditorHint => "Space oynat   ·   S böl   ·   Del sil   ·   Ctrl+Z geri al   ·   Ctrl+Shift+Z yinele",
         "Space play   ·   S split   ·   Del delete   ·   Ctrl+Z undo   ·   Ctrl+Shift+Z redo";
+
+    ChangeFolder => "Klasörü değiştir", "Change folder";
+    FolderPickerFailed => "Klasör seçme penceresi açılamadı", "Could not open the folder picker";
+    OpenFolder => "Klasörü aç", "Open folder";
+    ChooseFolderPrompt => "Shortların çıkarılacağı klasörü seç", "Choose where shorts are exported";
+    ExportFolder => "Klasör:", "Folder:";
+    DefaultFolder => "(varsayılan)", "(default)";
+    ExportFailed => "Çıkarılamadı:", "Could not export:";
+    Copying => "Klasöre kopyalanıyor…", "Copying to the folder…";
+    NeedsRender => "Düzenlendi; çıkarırken yeniden render edilir", "Edited; rendered again on export";
+    RenderReady => "Render hazır", "Rendered";
+    AllStreams => "Tüm yayınlar", "All streams";
+    NotPosted => "Paylaşılmamış", "Not posted";
+    Posted => "Paylaşılan", "Posted";
+    PostedAll => "Hepsi", "All";
+    PostedOn => "Paylaştım", "Posted on";
+    OtherPlatform => "Başka", "Other";
+    CopyTitle => "Başlığı kopyala", "Copy title";
+    CopyDescription => "Açıklamayı kopyala", "Copy description";
+    CopyAll => "Hepsini kopyala", "Copy all";
+    Copied => "Kopyalandı", "Copied";
+    NoDescription => "Boş", "Empty";
+    Unapprove => "Onaydan çıkar", "Unapprove";
+    Unapproved => "Onaydan çıkarıldı; incelemede yeniden bekliyor.",
+        "Unapproved; it waits in review again.";
+    NothingApproved => "Henüz onaylanan short yok", "No approved shorts yet";
+    NothingApprovedBody => "İncelemede onayladığın shortlar burada, dışa aktarılmaya hazır bekler.",
+        "Shorts you approve in review wait here, ready to export.";
 }
 
 pub fn t(key: K) -> &'static str {
@@ -722,6 +750,34 @@ pub fn rendering(fraction: f64) -> String {
     pick(
         format!("Oluşturuluyor %{:.0}", fraction * 100.0),
         format!("Rendering {:.0}%", fraction * 100.0),
+    )
+}
+
+pub fn posted_of(shared: usize, total: usize) -> String {
+    pick(
+        format!("{shared} / {total} paylaşıldı"),
+        format!("{shared} / {total} posted"),
+    )
+}
+
+pub fn export_to(dir: &str) -> String {
+    pick(format!("{dir} klasörüne çıkar"), format!("Export to {dir}"))
+}
+
+pub fn export_all(count: usize) -> String {
+    pick(
+        format!("Tümünü çıkar ({count})"),
+        format!("Export all ({count})"),
+    )
+}
+
+pub fn exported(count: usize) -> String {
+    pick(
+        format!("{count} short klasöre çıkarıldı"),
+        format!(
+            "Exported {count} short{}",
+            if count == 1 { "" } else { "s" }
+        ),
     )
 }
 

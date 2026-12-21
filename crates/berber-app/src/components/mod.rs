@@ -9,8 +9,8 @@ pub mod title_bar;
 use std::sync::{Arc, LazyLock};
 
 use gpui::{
-    FontWeight, Image, ImageFormat, IntoElement, ParentElement, Styled, div, img, prelude::*, px,
-    relative,
+    AnyView, App, FontWeight, Image, ImageFormat, IntoElement, ParentElement, SharedString, Styled,
+    Window, div, img, prelude::*, px, relative,
 };
 
 use crate::theme::{self, c};
@@ -109,4 +109,27 @@ pub fn label(text: &'static str) -> impl IntoElement {
         .font_weight(FontWeight::EXTRA_BOLD)
         .text_color(c(theme::MUTED))
         .child(text)
+}
+
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(c(theme::LINE_DASHED))
+            .bg(c(theme::NAV_ACTIVE))
+            .text_size(px(12.))
+            .text_color(c(theme::TEXT))
+            .font_family(theme::UI_FONT)
+            .child(self.0.clone())
+    }
+}
+
+pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
 }

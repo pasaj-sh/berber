@@ -8,10 +8,10 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
-use berber_core::pipeline::Event;
+use berber_core::pipeline::{Cancel, Env, Event, Render};
 use berber_core::settings::Key;
 use berber_core::store::StreamStatus;
-use berber_core::{Failure, Message, Paths, Pipeline, Settings, Source, Store, Worker};
+use berber_core::{Failure, Message, Paths, Pipeline, Settings, Source, Store, Tools, Worker};
 use gpui::{Context, EventEmitter};
 
 pub struct Data {
@@ -108,6 +108,29 @@ impl Data {
             queued,
         })
     }
+}
+
+/// Renders one short off the UI thread's database connection, reporting through `send`.
+pub fn render_short(
+    paths: &Paths,
+    stream_id: i64,
+    position: i64,
+    send: &mut dyn FnMut(Event),
+) -> berber_core::Result<()> {
+    let store = Store::open(&paths.db_path())?;
+    let tools = Tools::new(paths)?;
+    let settings = Settings::load(&paths.config_path())?;
+    let env = Env {
+        store: &store,
+        paths,
+        tools: &tools,
+        settings: &settings,
+    };
+    let stage = Render {
+        positions: vec![position],
+        ..Render::default()
+    };
+    Pipeline::new(vec![Box::new(stage)]).run_stages(env, stream_id, &Cancel::default(), send)
 }
 
 pub struct Added {

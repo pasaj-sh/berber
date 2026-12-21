@@ -14,12 +14,14 @@ pub mod session;
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 
 pub use edit::Edit;
 
 use crate::moments::parts::fingerprint;
+use crate::paths::Paths;
 use crate::transcript::{read_json, write_json};
 use crate::{Error, Result};
 
@@ -76,6 +78,72 @@ pub fn key(edit_json: &[u8], edit: &Edit) -> String {
 /// Whether `video` is missing or was made from something other than `key`.
 pub fn needs_render(video: &Path, rendered: &Path, key: &str) -> bool {
     !video.is_file() || Rendered::read(rendered).is_none_or(|r| r.key != key)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderState {
+    Missing,
+    /// The video was made from an older edit.
+    Stale,
+    Fresh,
+}
+
+/// Whether the short's video is there and matches its edit; one without an edit file has
+/// nothing to be compared with.
+pub fn state(paths: &Paths, stream_id: i64, position: i64) -> RenderState {
+    if !paths.short_video_path(stream_id, position).is_file() {
+        return RenderState::Missing;
+    }
+    let edit_path = paths.edit_path(stream_id, position);
+    let Ok(json) = fs::read(&edit_path) else {
+        return RenderState::Fresh;
+    };
+    let Ok(edit) = Edit::read(&edit_path) else {
+        return RenderState::Stale;
+    };
+    let rendered = Rendered::read(&paths.rendered_path(stream_id, position));
+    if rendered.is_some_and(|r| r.key == key(&json, &edit)) {
+        RenderState::Fresh
+    } else {
+        RenderState::Stale
+    }
+}
+
+const THUMBNAIL_WIDTH: u32 = 270;
+
+/// The short's thumbnail, taken from its video once and again whenever the video changes.
+pub fn thumbnail(ffmpeg: &Path, paths: &Paths, stream_id: i64, position: i64) -> Result<PathBuf> {
+    let video = paths.short_video_path(stream_id, position);
+    let jpeg = paths.thumbnail_path(stream_id, position);
+    let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    let made =
+        modified(&video).ok_or_else(|| Error::io(&video)(std::io::ErrorKind::NotFound.into()))?;
+    if modified(&jpeg).is_some_and(|at| at >= made) {
+        return Ok(jpeg);
+    }
+    let partial = jpeg.with_extension("part.jpg");
+    let mut failure = String::new();
+    // A short shorter than the first try still has a first picture.
+    for at in ["1", "0"] {
+        let out = Command::new(ffmpeg)
+            .args(["-nostdin", "-loglevel", "error", "-y", "-ss", at, "-i"])
+            .arg(&video)
+            .args(["-frames:v", "1", "-q:v", "4", "-vf"])
+            .arg(format!("scale={THUMBNAIL_WIDTH}:-2"))
+            .arg(&partial)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(Error::io(ffmpeg))?;
+        if out.status.success() && fs::metadata(&partial).is_ok_and(|m| m.len() > 0) {
+            fs::rename(&partial, &jpeg).map_err(Error::io(&jpeg))?;
+            return Ok(jpeg);
+        }
+        failure = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    }
+    Err(Error::ToolFailed {
+        tool: crate::Tool::Ffmpeg,
+        message: failure,
+    })
 }
 
 /// `to` as seen from `from`, both absolute, when they share a root; `None` across drives.
@@ -197,6 +265,86 @@ mod tests {
         assert!(needs_render(&video, &rendered, &first));
         fs::remove_file(&video).unwrap();
         assert!(needs_render(&video, &rendered, &second));
+    }
+
+    #[test]
+    fn render_state_follows_the_edit() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::portable(home.path());
+        assert_eq!(state(&paths, 1, 2), RenderState::Missing);
+        let video = paths.short_video_path(1, 2);
+        fs::create_dir_all(video.parent().unwrap()).unwrap();
+        fs::write(&video, b"mp4").unwrap();
+        assert_eq!(
+            state(&paths, 1, 2),
+            RenderState::Fresh,
+            "no edit to compare"
+        );
+
+        let source = home.path().join("vod.mp4");
+        fs::write(&source, b"video").unwrap();
+        let edit = edit::generate(
+            &short(vec![(1.0, 2.0)]),
+            &source,
+            &framing(Layout::FaceScreen, Some(overlay())),
+            &Seen::default(),
+            &segments(),
+            &Settings::default(),
+        );
+        let edit_path = paths.edit_path(1, 2);
+        edit.write(&edit_path).unwrap();
+        assert_eq!(state(&paths, 1, 2), RenderState::Stale, "never rendered");
+        let json = fs::read(&edit_path).unwrap();
+        Rendered {
+            key: key(&json, &edit),
+            encoder: "libx264".into(),
+            seconds: 1.0,
+            size: 3,
+            rendered_at: "2026-12-20T10:00:00Z".into(),
+        }
+        .write(&paths.rendered_path(1, 2))
+        .unwrap();
+        assert_eq!(state(&paths, 1, 2), RenderState::Fresh);
+
+        let mut changed = edit.clone();
+        changed.censor = !changed.censor;
+        changed.write(&edit_path).unwrap();
+        assert_eq!(state(&paths, 1, 2), RenderState::Stale);
+        fs::write(&edit_path, b"{").unwrap();
+        assert_eq!(state(&paths, 1, 2), RenderState::Stale, "unreadable edit");
+    }
+
+    #[test]
+    fn a_thumbnail_newer_than_the_video_is_kept() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::portable(home.path());
+        let no_ffmpeg = home.path().join("no-ffmpeg");
+        assert!(thumbnail(&no_ffmpeg, &paths, 1, 2).is_err(), "no video");
+        let video = paths.short_video_path(1, 2);
+        fs::create_dir_all(video.parent().unwrap()).unwrap();
+        fs::write(&video, b"mp4").unwrap();
+        let jpeg = paths.thumbnail_path(1, 2);
+        fs::write(&jpeg, b"jpeg").unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&jpeg)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(thumbnail(&no_ffmpeg, &paths, 1, 2).unwrap(), jpeg);
+
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&jpeg)
+            .unwrap()
+            .set_modified(earlier)
+            .unwrap();
+        assert!(
+            thumbnail(&no_ffmpeg, &paths, 1, 2).is_err(),
+            "made again once the video is newer"
+        );
     }
 
     #[test]

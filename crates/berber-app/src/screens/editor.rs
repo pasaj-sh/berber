@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use berber_core::Error;
 use berber_core::censor;
 use berber_core::framing::Framing;
-use berber_core::pipeline::{Cancel, Env, Event, Render as RenderShorts, short_framing};
+use berber_core::pipeline::{Event, short_framing};
 use berber_core::render::ass::LEAD_S;
 use berber_core::render::captions::Stitch;
 use berber_core::render::compose::{self, Composition};
@@ -13,7 +14,6 @@ use berber_core::render::edit::{Edit, Font, Place, Position, Size};
 use berber_core::render::levels::{self, Levels};
 use berber_core::render::session::{Edge, Kept, Session};
 use berber_core::store::Short;
-use berber_core::{Error, Paths, Pipeline, Settings, Store, Tools};
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -24,7 +24,7 @@ use gpui::{
 use crate::components::button::{Button, Kind};
 use crate::components::progress_bar;
 use crate::components::text_field::{TextField, TextFieldEvent, secondary};
-use crate::data::Data;
+use crate::data::{Data, render_short};
 use crate::format::{seconds, tenths};
 use crate::i18n::{self, K};
 use crate::player::{Media, Player};
@@ -175,28 +175,6 @@ fn tick_step(span: f64) -> f64 {
         .into_iter()
         .find(|step| span / step <= 8.0)
         .unwrap_or(300.0)
-}
-
-fn render_short(
-    paths: &Paths,
-    stream_id: i64,
-    position: i64,
-    send: &mut dyn FnMut(Event),
-) -> berber_core::Result<()> {
-    let store = Store::open(&paths.db_path())?;
-    let tools = Tools::new(paths)?;
-    let settings = Settings::load(&paths.config_path())?;
-    let env = Env {
-        store: &store,
-        paths,
-        tools: &tools,
-        settings: &settings,
-    };
-    let stage = RenderShorts {
-        positions: vec![position],
-        ..RenderShorts::default()
-    };
-    Pipeline::new(vec![Box::new(stage)]).run_stages(env, stream_id, &Cancel::default(), send)
 }
 
 impl EditorScreen {
