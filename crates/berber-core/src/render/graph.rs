@@ -456,6 +456,10 @@ mod tests {
         has_audio: true,
     };
 
+    fn x264() -> &'static Encoder {
+        PREFERENCE.iter().find(|e| e.name == "libx264").unwrap()
+    }
+
     fn edit(layout: Layout) -> Edit {
         let mut edit = generate(
             &short(vec![(100.0, 110.0), (130.0, 140.5)]),
@@ -486,7 +490,7 @@ mod tests {
             &SOURCE,
             &composition,
             &overlays,
-            &PREFERENCE[0],
+            x264(),
             "../../../../fonts",
         );
         assert_eq!(
@@ -516,7 +520,7 @@ mod tests {
             &SOURCE,
             &composition,
             &overlays,
-            &PREFERENCE[0],
+            x264(),
             "../../../../fonts",
             Path::new("short.mp4.part"),
         )
@@ -629,14 +633,7 @@ mod tests {
             bubble: Some((960, 200)),
             logo: None,
         };
-        let filter = filter(
-            &edit,
-            &SOURCE,
-            &composition,
-            &overlays,
-            &PREFERENCE[0],
-            "fonts",
-        );
+        let filter = filter(&edit, &SOURCE, &composition, &overlays, x264(), "fonts");
         let chains = chains(&filter);
         assert_eq!(chains[3], "[cv]fps=60,setsar=1,split=2[c0][c1]");
         assert_eq!(
@@ -706,14 +703,7 @@ mod tests {
             bubble: Some((960, 300)),
             logo: None,
         };
-        let filter = filter(
-            &edit,
-            &SOURCE,
-            &composition,
-            &overlays,
-            &PREFERENCE[0],
-            "fonts",
-        );
+        let filter = filter(&edit, &SOURCE, &composition, &overlays, x264(), "fonts");
         let chains = chains(&filter);
         assert_eq!(
             chains[3..7],
@@ -762,9 +752,9 @@ mod tests {
             bubble: None,
             logo: None,
         };
-        let before = filter(&edit, &SOURCE, &composition, &overlays, &PREFERENCE[0], "f");
+        let before = filter(&edit, &SOURCE, &composition, &overlays, x264(), "f");
         assert_eq!(
-            filter(&back, &SOURCE, &composition, &overlays, &PREFERENCE[0], "f"),
+            filter(&back, &SOURCE, &composition, &overlays, x264(), "f"),
             before
         );
         assert!(!before.contains("trim=") && !before.contains("concat=n=1:v=1:a=0"));

@@ -1,6 +1,6 @@
-//! Choosing the H.264 encoder. The ffmpeg berber downloads is the LGPL build, which has no
-//! x264; what it has depends on the system and its graphics hardware, so encoders are tried
-//! best first until one works.
+//! Choosing the H.264 encoder. The ffmpeg berber downloads is an LGPL build without x264 on
+//! Linux and Windows, and a GPL build with it on macOS; what else it has depends on the system
+//! and its graphics hardware, so encoders are tried best first until one works.
 
 use std::process::{Command, Output};
 
@@ -39,8 +39,14 @@ impl Encoder {
     }
 }
 
-/// Best picture for the size first. Bitrates suit 1080x1920 at up to 60 fps.
+/// Best picture for the size first, but for VideoToolbox: only macOS has it, and there x264
+/// would take most of the processor's time. Bitrates suit 1080x1920 at up to 60 fps.
 pub const PREFERENCE: &[Encoder] = &[
+    Encoder {
+        name: "h264_videotoolbox",
+        args: &["-b:v", "10M", "-maxrate", "14M", "-profile:v", "high"],
+        device: None,
+    },
     Encoder {
         name: "libx264",
         args: &["-preset", "medium", "-crf", "20", "-profile:v", "high"],
@@ -66,11 +72,6 @@ pub const PREFERENCE: &[Encoder] = &[
             "-profile:v",
             "high",
         ],
-        device: None,
-    },
-    Encoder {
-        name: "h264_videotoolbox",
-        args: &["-b:v", "10M", "-maxrate", "14M", "-profile:v", "high"],
         device: None,
     },
     Encoder {
@@ -221,6 +222,8 @@ Encoders:
         assert_eq!(listed(&gpl)[0].name, "libx264");
         let mac = " V....D h264_videotoolbox    VideoToolbox H.264 Encoder (codec h264)\n";
         assert_eq!(names(&listed(mac)), ["h264_videotoolbox"]);
+        let mac = format!("{mac} V....D libx264              libx264 H.264\n");
+        assert_eq!(names(&listed(&mac)), ["h264_videotoolbox", "libx264"]);
         assert!(listed("").is_empty());
         assert!(listed(" A....D libx264 not really video\n").is_empty());
     }
