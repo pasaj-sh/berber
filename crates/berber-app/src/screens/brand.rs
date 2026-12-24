@@ -298,7 +298,7 @@ impl BrandScreen {
         let accent = cx.new(|cx| TextField::new("#RRGGBB", window, cx));
         let end_text = cx.new(|cx| TextField::new(i18n::t(K::BrandEndCardDefault), window, cx));
         let player = cx.new(|_| {
-            let mut player = Player::new(data.ffmpeg.clone(), data.ffprobe.clone());
+            let mut player = Player::new(data.paths.clone());
             player.still(px(PREVIEW_W));
             player
         });

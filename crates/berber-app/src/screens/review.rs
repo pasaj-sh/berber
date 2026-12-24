@@ -158,7 +158,7 @@ impl ReviewScreen {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let player = cx.new(|_| Player::new(data.ffmpeg.clone(), data.ffprobe.clone()));
+        let player = cx.new(|_| Player::new(data.paths.clone()));
         let title = cx.new(|cx| TextField::new("", window, cx));
         let description = cx.new(|cx| TextField::new("", window, cx).multiline(4));
         let reject_note = cx.new(|cx| TextField::new(i18n::t(K::RejectNote), window, cx));

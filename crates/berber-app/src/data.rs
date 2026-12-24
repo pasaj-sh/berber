@@ -12,7 +12,7 @@ use berber_core::pipeline::{Cancel, Env, Event, Render};
 use berber_core::settings::Key;
 use berber_core::store::StreamStatus;
 use berber_core::{Failure, Message, Paths, Pipeline, Settings, Source, Store, Tools, Worker};
-use gpui::{Context, EventEmitter};
+use gpui::{Context, EventEmitter, Task};
 
 pub struct Data {
     pub paths: Paths,
@@ -21,8 +21,6 @@ pub struct Data {
     pub first_launch: bool,
     pub worker: Option<Worker>,
     pub worker_error: Option<Failure>,
-    pub ffmpeg: PathBuf,
-    pub ffprobe: PathBuf,
 }
 
 impl Data {
@@ -34,7 +32,6 @@ impl Data {
         let first_launch = !paths.config_path().exists();
         let settings = Settings::load(&paths.config_path())
             .with_context(|| format!("reading {}", paths.config_path().display()))?;
-        let (ffmpeg, ffprobe) = crate::player::locate(&paths);
         let (worker, events, worker_error) =
             match Worker::spawn_auto(paths.clone(), Pipeline::standard()) {
                 Ok((worker, events)) => {
@@ -62,10 +59,13 @@ impl Data {
             first_launch,
             worker,
             worker_error,
-            ffmpeg,
-            ffprobe,
         };
         Ok((Rc::new(data), events))
+    }
+
+    /// Where ffmpeg is now: berber may have downloaded it since it was started.
+    pub fn ffmpeg(&self) -> PathBuf {
+        crate::player::locate(&self.paths).0
     }
 
     pub fn settings(&self) -> Ref<'_, Settings> {
@@ -171,6 +171,9 @@ impl Live {
 #[derive(Default)]
 pub struct Hub {
     live: HashMap<i64, Live>,
+    /// Keeps the computer from sleeping, and macOS from slowing berber down in the
+    /// background, for as long as it is held.
+    awake: Option<Task<()>>,
 }
 
 impl EventEmitter<Event> for Hub {}
@@ -225,12 +228,27 @@ impl Hub {
                 self.live.remove(&id);
             }
         }
+        self.stay_awake(cx);
         cx.emit(event);
         cx.notify();
     }
 
+    /// Hours of work should not stop because nobody touched the computer.
+    fn stay_awake(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_empty() {
+            self.awake = None;
+        } else if self.awake.is_none() {
+            let guard = cx.prevent_idle_sleep("Processing a stream");
+            self.awake = Some(cx.spawn(async move |_, _| match guard.await {
+                Ok(_guard) => std::future::pending().await,
+                Err(err) => eprintln!("the computer may go to sleep while working: {err:#}"),
+            }));
+        }
+    }
+
     pub fn forget(&mut self, stream_id: i64, cx: &mut Context<Self>) {
         if self.live.remove(&stream_id).is_some() {
+            self.stay_awake(cx);
             cx.notify();
         }
     }
@@ -240,6 +258,7 @@ impl Hub {
         self.live
             .entry(stream_id)
             .or_insert_with(|| Live::new(None));
+        self.stay_awake(cx);
         cx.notify();
     }
 }

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use berber_core::Paths;
 use gpui::{
     AnyElement, App, Bounds, Context, Image, ImageFormat, MouseButton, MouseDownEvent, ObjectFit,
     Pixels, RenderImage, Task, Window, canvas, div, img, prelude::*, px, relative,
@@ -109,8 +110,9 @@ struct Open {
 }
 
 pub struct Player {
+    paths: Paths,
+    /// Looked up again for each video, as berber may download it after the player is made.
     ffmpeg: PathBuf,
-    ffprobe: PathBuf,
     path: Option<PathBuf>,
     info: Option<VideoInfo>,
     picture: Picture,
@@ -176,11 +178,11 @@ fn framed_size(info: &VideoInfo) -> (u32, u32) {
 }
 
 impl Player {
-    pub fn new(ffmpeg: PathBuf, ffprobe: PathBuf) -> Self {
+    pub fn new(paths: Paths) -> Self {
         let debug = debugging();
         Self {
-            ffmpeg,
-            ffprobe,
+            paths,
+            ffmpeg: PathBuf::new(),
             path: None,
             info: None,
             picture: Picture::Fill,
@@ -233,7 +235,9 @@ impl Player {
         };
         self.framed = !self.looks.is_empty();
         let letterbox = picture != Picture::Fill || self.framed;
-        let info = match decoder::probe(&self.ffprobe, &path) {
+        let (ffmpeg, ffprobe) = locate(&self.paths);
+        self.ffmpeg = ffmpeg;
+        let info = match decoder::probe(&ffprobe, &path) {
             Ok(info) => info,
             Err(e) => {
                 eprintln!("could not open {}: {e:#}", path.display());
@@ -1099,7 +1103,7 @@ mod tests {
 
     #[test]
     fn looks_never_split_the_decoding() {
-        let mut player = Player::new(PathBuf::new(), PathBuf::new());
+        let mut player = Player::new(Paths::portable("unused"));
         player.ranged = true;
         player.looks = vec![(0.0, Vec::new()), (16.0, Vec::new()), (40.0, Vec::new())];
         player.place(&[(100.0, 130.0), (200.0, 220.0)], 300.0);

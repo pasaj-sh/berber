@@ -145,7 +145,7 @@ impl ApprovedScreen {
         cx: &mut Context<Self>,
     ) -> Self {
         let player = cx.new(|_| {
-            let mut player = Player::new(data.ffmpeg.clone(), data.ffprobe.clone());
+            let mut player = Player::new(data.paths.clone());
             player.compact(px(500.), px(200.));
             player
         });
@@ -292,7 +292,7 @@ impl ApprovedScreen {
             .map(|s| (s.id, s.stream_id, s.position, s.exported_to.clone()))
             .collect();
         let paths = self.data.paths.clone();
-        let ffmpeg = self.data.ffmpeg.clone();
+        let ffmpeg = self.data.ffmpeg();
         let (tx, rx) = async_channel::unbounded::<(i64, Files)>();
         let spawned = std::thread::Builder::new()
             .name("approved-files".into())

@@ -589,6 +589,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finds_an_ffmpeg_downloaded_later() {
+        use berber_core::{Paths, Tool, Tools};
+        let home = std::env::temp_dir().join(format!("berber-locate-{}", std::process::id()));
+        let paths = Paths::portable(&home);
+        let dir = Tools::new(&paths).unwrap().dir().to_path_buf();
+        assert!(!locate(&paths).1.starts_with(&dir));
+        let ffprobe = dir.join(format!(
+            "{}{}",
+            Tool::Ffprobe.as_str(),
+            std::env::consts::EXE_SUFFIX
+        ));
+        std::fs::write(&ffprobe, "").unwrap();
+        assert_eq!(locate(&paths).1, ffprobe);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn small_copies_average_blocks() {
         let (w, h) = (40, 20);
         let mut bgra = vec![0u8; (w * h * 4) as usize];

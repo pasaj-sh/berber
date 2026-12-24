@@ -184,7 +184,7 @@ fn tick_step(span: f64) -> f64 {
 impl EditorScreen {
     pub fn new(data: Rc<Data>, cx: &mut Context<Self>) -> Self {
         let player = cx.new(|_| {
-            let mut player = Player::new(data.ffmpeg.clone(), data.ffprobe.clone());
+            let mut player = Player::new(data.paths.clone());
             player.compact(px(PREVIEW_RESERVE), px(260.));
             player
         });
@@ -540,7 +540,7 @@ impl EditorScreen {
         } else {
             session.edit().source.clone()
         };
-        let ffmpeg: PathBuf = self.data.ffmpeg.clone();
+        let ffmpeg: PathBuf = self.data.ffmpeg();
         let cache = paths.levels_path(stream_id, position);
         let source_duration = session.source_duration();
         let job = cx.background_spawn(async move {
