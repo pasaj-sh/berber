@@ -38,6 +38,6 @@ toml = "1.2.3"
 tract-onnx = { version = "0.23.12", default-features = false }
 ureq = { version = "3.6.0", features = ["json"] }
 which = "8.0.7"
-whisper-rs = "0.16.0"
+whisper-rs = { version = "0.16.0", features = ["log_backend"] }
 xz2 = { version = "0.1.7", features = ["static"] }
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
