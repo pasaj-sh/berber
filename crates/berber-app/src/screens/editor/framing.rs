@@ -522,7 +522,12 @@ impl EditorScreen {
                             div()
                                 .absolute()
                                 .left_0()
-                                .top(px(-20.))
+                                // Inside the box when there is no room above it.
+                                .top(px(if crop.y as f32 * scale < 10. {
+                                    0.
+                                } else {
+                                    -20.
+                                }))
                                 .px(px(7.))
                                 .py(px(2.))
                                 .bg(c(color))

@@ -575,7 +575,7 @@ impl Player {
             Some((reserve, width)) => (window.viewport_size().height - reserve)
                 .clamp(px(240.), px(960.))
                 .min(width * 16. / 9.),
-            None => (window.viewport_size().height - px(320.)).clamp(px(320.), px(960.)),
+            None => (window.viewport_size().height - px(340.)).clamp(px(320.), px(960.)),
         };
         let height = height.round();
         ((height * 9. / 16.).round(), height)
@@ -974,12 +974,17 @@ impl Render for Player {
         if let Some(at) = self.reopen_at.take() {
             self.open_at(at, size);
         }
+        let waiting = self.open.as_ref().is_some_and(|open| open.first_frame);
         self.tick(window, cx);
         self.redraw = match &mut self.open {
-            Some(open) if self.playing || open.first_frame => {
+            Some(open) if self.playing || waiting => {
                 // Redraw when the next frame is due instead of on every vsync.
                 let wait = if self.playing {
                     open.decoder.next_due_in()
+                } else if !open.first_frame {
+                    // Views drawn before the player, like the framing editor's source, get the
+                    // picture that just arrived on one more draw.
+                    Duration::ZERO
                 } else {
                     Duration::from_millis(10)
                 };
