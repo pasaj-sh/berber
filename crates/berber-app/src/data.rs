@@ -3,8 +3,9 @@
 
 use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
@@ -12,7 +13,22 @@ use berber_core::pipeline::{Cancel, Env, Event, Render};
 use berber_core::settings::Key;
 use berber_core::store::StreamStatus;
 use berber_core::{Failure, Message, Paths, Pipeline, Settings, Source, Store, Tools, Worker};
-use gpui::{Context, EventEmitter, Task};
+use gpui::{Context, EventEmitter, Image, ImageFormat, Task};
+
+/// A rendered short's picture, made first when it is missing or older than the video. Slow, so
+/// not for the UI thread.
+pub fn thumbnail(
+    ffmpeg: &Path,
+    paths: &Paths,
+    stream_id: i64,
+    position: i64,
+) -> Option<Arc<Image>> {
+    let jpeg = berber_core::render::thumbnail(ffmpeg, paths, stream_id, position)
+        .map_err(|err| eprintln!("no thumbnail for {position}: {err}"))
+        .ok()?;
+    let bytes = std::fs::read(jpeg).ok()?;
+    Some(Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes)))
+}
 
 pub struct Data {
     pub paths: Paths,

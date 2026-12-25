@@ -1,4 +1,8 @@
-use gpui::{App, ClickEvent, ElementId, SharedString, Window, div, prelude::*, px};
+use std::sync::Arc;
+
+use gpui::{
+    App, ClickEvent, ElementId, Image, ObjectFit, SharedString, Window, div, img, prelude::*, px,
+};
 
 use crate::theme::{self, c};
 
@@ -21,6 +25,7 @@ pub struct ListRow {
     meta: SharedString,
     meta_color: u32,
     selected: bool,
+    thumbnail: Option<Arc<Image>>,
     on_click: Option<Handler>,
 }
 
@@ -37,6 +42,7 @@ impl ListRow {
             meta: meta.into(),
             meta_color: theme::MUTED,
             selected: false,
+            thumbnail: None,
             on_click: None,
         }
     }
@@ -53,6 +59,12 @@ impl ListRow {
 
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// The short's picture; without one the row shows an empty frame.
+    pub fn thumbnail(mut self, thumbnail: Option<Arc<Image>>) -> Self {
+        self.thumbnail = thumbnail;
         self
     }
 
@@ -118,12 +130,22 @@ impl RenderOnce for ListRow {
                     .w(px(30.))
                     .h(px(52.))
                     .flex_none()
+                    .relative()
                     .rounded(px(5.))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
                     .bg(c(theme::THUMB_BOTTOM))
-                    .child(div().h(px(26.)).bg(c(theme::THUMB_TOP))),
+                    .child(div().h(px(26.)).bg(c(theme::THUMB_TOP)))
+                    .children(self.thumbnail.map(|image| {
+                        img(image)
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .rounded(px(5.))
+                            .object_fit(ObjectFit::Cover)
+                    })),
             )
             .child(
                 div()

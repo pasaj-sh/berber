@@ -15,8 +15,8 @@ use berber_core::settings::Key;
 use berber_core::store::{SharePlatform, Short, Stream};
 use gpui::{
     App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Image,
-    ImageFormat, KeyBinding, ObjectFit, PathPromptOptions, Subscription, Task, Window, actions,
-    div, img, prelude::*, px,
+    KeyBinding, ObjectFit, PathPromptOptions, Subscription, Task, Window, actions, div, img,
+    prelude::*, px,
 };
 
 use crate::components::button::{Button, Kind};
@@ -24,7 +24,7 @@ use crate::components::chip::{Chip, Tone};
 use crate::components::dialog::{self, Dialog};
 use crate::components::text_field::{TextField, TextFieldEvent};
 use crate::components::{label, progress_bar, tooltip};
-use crate::data::{Data, Hub, render_short};
+use crate::data::{Data, Hub, render_short, thumbnail};
 use crate::format::{seconds, short_path};
 use crate::i18n::{self, K};
 use crate::player::{Media, Player};
@@ -300,13 +300,8 @@ impl ApprovedScreen {
                 for (id, stream_id, position, exported_to) in wanted {
                     let state = render::state(&paths, stream_id, position);
                     let thumbnail = (state != RenderState::Missing)
-                        .then(|| render::thumbnail(&ffmpeg, &paths, stream_id, position))
-                        .and_then(|made| {
-                            made.map_err(|err| eprintln!("no thumbnail for {position}: {err}"))
-                                .ok()
-                        })
-                        .and_then(|jpeg| std::fs::read(jpeg).ok())
-                        .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes)));
+                        .then(|| thumbnail(&ffmpeg, &paths, stream_id, position))
+                        .flatten();
                     let files = Files {
                         state,
                         thumbnail,
@@ -960,6 +955,7 @@ impl ApprovedScreen {
                     .line_height(px(17.))
                     .font_weight(FontWeight::EXTRA_BOLD)
                     .line_clamp(2)
+                    .text_ellipsis()
                     .child(title),
             )
             .child(

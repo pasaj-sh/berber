@@ -134,11 +134,23 @@ fn main() -> Result<()> {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx, _| cx.quit()).detach();
 
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        // Smaller when it would not fit. Wayland names no primary display, so there the window
+        // has to fit on every one.
+        let mut window = size(px(1440.), px(900.));
+        let displays = match cx.primary_display() {
+            Some(display) => vec![display],
+            None => cx.displays(),
+        };
+        for display in displays {
+            let room = display.visible_bounds().size;
+            window.width = window.width.min(room.width);
+            window.height = window.height.min(room.height);
+        }
+        let bounds = Bounds::centered(None, window, cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(1100.), px(680.))),
+                window_min_size: Some(size(px(1200.), px(680.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(i18n::t(i18n::K::AppTitle).into()),
                     appears_transparent: true,

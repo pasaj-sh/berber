@@ -1,6 +1,8 @@
 //! The review desk: the stream's shorts, the player, and approving or rejecting each one.
 
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use berber_core::framing::{Framing, Layout};
 use berber_core::learn::{Learned, Lesson};
@@ -10,8 +12,8 @@ use berber_core::store::{
     RejectReason, Short, ShortOrder, ShortQuery, ShortStatus, Stream, StreamStatus,
 };
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding,
-    Subscription, Window, actions, div, prelude::*, px,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Image, KeyBinding,
+    Subscription, Task, Window, actions, div, prelude::*, px,
 };
 
 use crate::components::button::{Button, Kind};
@@ -20,7 +22,7 @@ use crate::components::dialog::{self, Dialog};
 use crate::components::list_row::{ListRow, Mark};
 use crate::components::text_field::{TextField, TextFieldEvent};
 use crate::components::{label, tooltip};
-use crate::data::{Data, Hub};
+use crate::data::{Data, Hub, thumbnail};
 use crate::format::clock;
 use crate::i18n::{self, K};
 use crate::player::{Media, Player};
@@ -51,6 +53,9 @@ actions!(
 );
 
 const CONTEXT: &str = "ReviewDesk";
+
+/// Below this window width the side columns give the player room.
+const NARROW: f32 = 1360.;
 
 pub fn bind_keys(cx: &mut App) {
     let context = Some("ReviewDesk && !TextField");
@@ -140,6 +145,9 @@ pub struct ReviewScreen {
     deleting: Option<i64>,
     /// The short is not rendered and the stream's video was deleted to free up space.
     source_gone: bool,
+    /// Pictures of the rendered shorts, by id.
+    thumbnails: HashMap<i64, Arc<Image>>,
+    scan: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -233,6 +241,8 @@ impl ReviewScreen {
             error: None,
             deleting: None,
             source_gone: false,
+            thumbnails: HashMap::new(),
+            scan: None,
             _subscriptions: subscriptions,
         }
     }
@@ -338,7 +348,49 @@ impl ReviewScreen {
             Ok(shorts) => self.shorts = shorts,
             Err(err) => self.error = Some(i18n::error(err.kind()).into()),
         }
+        self.load_thumbnails(cx);
         cx.notify();
+    }
+
+    /// Reads the rendered shorts' pictures off the UI thread, making the missing ones.
+    fn load_thumbnails(&mut self, cx: &mut Context<Self>) {
+        let wanted: Vec<(i64, i64, i64)> = self
+            .shorts
+            .iter()
+            .map(|s| (s.id, s.stream_id, s.position))
+            .collect();
+        let paths = self.data.paths.clone();
+        let ffmpeg = self.data.ffmpeg();
+        let (tx, rx) = async_channel::unbounded();
+        let spawned = std::thread::Builder::new()
+            .name("review-thumbnails".into())
+            .spawn(move || {
+                for (id, stream_id, position) in wanted {
+                    if !paths.short_video_path(stream_id, position).is_file() {
+                        continue;
+                    }
+                    if let Some(image) = thumbnail(&ffmpeg, &paths, stream_id, position)
+                        && tx.send_blocking((id, image)).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            eprintln!("could not read the shorts' thumbnails: {err}");
+            return;
+        }
+        self.scan = Some(cx.spawn(async move |this, cx| {
+            while let Ok((id, image)) = rx.recv().await {
+                let kept = this.update(cx, |this, cx| {
+                    this.thumbnails.insert(id, image);
+                    cx.notify();
+                });
+                if kept.is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Stops the sound when the desk is left.
@@ -718,7 +770,7 @@ impl ReviewScreen {
         berber_core::censor::shown(text, self.data.settings().censor)
     }
 
-    fn list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn list(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let decided = self
             .shorts
             .iter()
@@ -758,6 +810,7 @@ impl ReviewScreen {
                 .mark(mark)
                 .meta_color(color)
                 .selected(selected)
+                .thumbnail(self.thumbnails.get(&id).cloned())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.select(id, cx);
                     window.focus(&this.focus, cx);
@@ -766,7 +819,7 @@ impl ReviewScreen {
             .collect();
         let empty = rows.is_empty();
         div()
-            .w(px(292.))
+            .w(px(if narrow { 250. } else { 292. }))
             .flex_none()
             .h_full()
             .border_r_1()
@@ -854,6 +907,11 @@ impl ReviewScreen {
         });
         let all_done =
             !self.shorts.is_empty() && self.shorts.iter().all(|s| s.status != ShortStatus::Pending);
+        let hint = i18n::t(if self.rejecting.is_some() {
+            K::RejectHint
+        } else {
+            K::ShortcutHint
+        });
         div()
             .flex_1()
             .min_w_0()
@@ -877,6 +935,7 @@ impl ReviewScreen {
                         div()
                             .flex()
                             .min_w_0()
+                            .overflow_hidden()
                             .gap(px(6.))
                             .child(
                                 div()
@@ -979,13 +1038,19 @@ impl ReviewScreen {
             .child(
                 div()
                     .mt_auto()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_x(px(16.))
+                    .gap_y(px(2.))
                     .text_size(px(12.))
                     .text_color(c(theme::MUTED))
-                    .whitespace_nowrap()
-                    .child(i18n::t(if self.rejecting.is_some() {
-                        K::RejectHint
-                    } else {
-                        K::ShortcutHint
+                    .children(hint.split("   ·   ").map(|key| {
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .child(key.trim().to_string())
                     })),
             )
     }
@@ -1065,7 +1130,7 @@ impl ReviewScreen {
             )
     }
 
-    fn details(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn details(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let short = self.current();
         let current_layout = short.and_then(|s| s.layout).or(self.default_layout);
         let mut layouts = self.layouts.clone();
@@ -1326,7 +1391,7 @@ impl ReviewScreen {
                 )
             });
         div()
-            .w(px(320.))
+            .w(px(if narrow { 290. } else { 320. }))
             .flex_none()
             .h_full()
             .border_l_1()
@@ -1381,7 +1446,8 @@ fn lesson_for(reason: RejectReason, before: &[Lesson], after: &[Lesson]) -> Opti
 }
 
 impl Render for ReviewScreen {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let narrow = window.viewport_size().width < px(NARROW);
         let desk = div()
             .id("review")
             .key_context(CONTEXT)
@@ -1435,9 +1501,9 @@ impl Render for ReviewScreen {
             );
         }
         let dialog = self.delete_dialog(cx);
-        desk.child(self.list(cx))
+        desk.child(self.list(narrow, cx))
             .child(self.center(cx))
-            .child(self.details(cx))
+            .child(self.details(narrow, cx))
             .children(dialog)
     }
 }
