@@ -16,7 +16,9 @@ pub const RIM_FILE: &str = "round-rim.png";
 
 /// Each part fades its sound in and out this fast, so a cut does not click.
 const AUDIO_FADE_S: f64 = 0.02;
-const LOUDNESS: &str = "loudnorm=I=-14:TP=-1.5:LRA=11";
+/// loudnorm gets the timestamps of its first three seconds wrong after a concat, whose time base
+/// is not the sample rate, so they are counted again from the samples.
+const LOUDNESS: &str = "loudnorm=I=-14:TP=-1.5:LRA=11,asetpts=N/SR/TB";
 pub const LOGO_W: u32 = 200;
 pub const LOGO_MARGIN: u32 = 40;
 const END_CARD_COLOR: &str = "0x111114";
@@ -511,7 +513,7 @@ mod tests {
                 "[t5][t6]overlay=x=60:y=1022:eof_action=pass[t7]",
                 "[t7]ass=filename=captions.ass:fontsdir=../../../../fonts[t8]",
                 "[t8]format=yuv420p[v]",
-                "[ca]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[a]",
+                "[ca]loudnorm=I=-14:TP=-1.5:LRA=11,asetpts=N/SR/TB,aresample=48000[a]",
             ]
         );
 
@@ -841,6 +843,88 @@ mod tests {
             red(pixel(1.6, (750, 1450))),
             "with the camera round where it was put"
         );
+    }
+
+    /// The sound plays on without a break: evening out its loudness once squeezed the first
+    /// three seconds of timestamps together and left a gap after them.
+    #[test]
+    fn the_sound_has_even_timestamps() {
+        let run = |c: &mut std::process::Command| c.output().ok().filter(|o| o.status.success());
+        let ready = ["ffmpeg", "ffprobe"]
+            .iter()
+            .all(|tool| run(std::process::Command::new(tool).arg("-version")).is_some());
+        if !ready {
+            eprintln!("skipped: ffmpeg or ffprobe is not on PATH");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("stream.mp4");
+        let made = run(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("color=c=blue:size=1920x1080:rate=10:duration=8")
+            .args(["-f", "lavfi", "-i"])
+            .arg("sine=frequency=330:sample_rate=48000:duration=8")
+            .args(["-c:v", "mpeg4", "-c:a", "aac", "-y"])
+            .arg(&video));
+        if made.is_none() {
+            eprintln!("skipped: this ffmpeg cannot make the test video");
+            return;
+        }
+        let mut edit = edit(Layout::FaceScreen);
+        edit.source = video;
+        edit.ranges = vec![(0.5, 3.0), (4.0, 7.0)];
+        edit.chat = None;
+        edit.captions.cues.clear();
+        let source = SourceInfo {
+            fps: 10.0,
+            ..SOURCE
+        };
+        let looks = compose::looks(&edit, 1920, 1080);
+        let overlays = crate::render::write_overlays(&edit, &looks, dir.path()).unwrap();
+        let encoder = Encoder {
+            name: "mpeg4",
+            args: &["-q:v", "4"],
+            device: None,
+        };
+        let out = dir.path().join("short.mp4");
+        let fonts = crate::render::filter_path(dir.path());
+        let rendered = std::process::Command::new("ffmpeg")
+            .current_dir(dir.path())
+            .args(args(
+                &edit,
+                &source,
+                &looks[0].1,
+                &overlays,
+                &encoder,
+                &fonts,
+                &out,
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            rendered.status.success(),
+            "{}",
+            String::from_utf8_lossy(&rendered.stderr)
+        );
+        let probe = run(std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a:0"])
+            .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+            .arg(&out))
+        .unwrap();
+        let times: Vec<f64> = String::from_utf8_lossy(&probe.stdout)
+            .lines()
+            .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
+            .collect();
+        assert!(times.len() > 200, "{} packets", times.len());
+        let packet = 1024.0 / 48000.0;
+        for pair in times.windows(2) {
+            let step = pair[1] - pair[0];
+            assert!(
+                (step - packet).abs() < 0.001,
+                "a packet at {} lasts {step} s",
+                pair[0]
+            );
+        }
     }
 
     #[test]

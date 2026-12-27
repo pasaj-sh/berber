@@ -26,7 +26,7 @@ use crate::transcript::{read_json, write_json};
 use crate::{Error, Result};
 
 /// Bumped when the same edit renders differently, so every short is made again.
-pub const RENDERER_VERSION: u32 = 1;
+pub const RENDERER_VERSION: u32 = 2;
 
 /// What was rendered last, kept next to the short as `rendered.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
